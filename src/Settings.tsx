@@ -329,7 +329,7 @@ export function Settings() {
           <span className="kbd">→</span>/<span className="kbd">Tab</span> Pick &nbsp;·&nbsp;{" "}
           <span className="kbd">Ctrl+A</span>/<span className="kbd">Alt+Q</span> AI
         </span>
-        <span>Harper EN + ID</span>
+        <span>EN + ID offline</span>
       </div>
 
       {toast && (

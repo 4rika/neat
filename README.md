@@ -1,10 +1,10 @@
 # Neat
 
-Lightweight Windows tray app for live English + Indonesian typing suggestions and selection-based AI writing polish, built with **Tauri v2**, **Rust**, **React/TypeScript**, and **`harper-core`**.
+Lightweight Windows tray app for live English + Indonesian typing suggestions and selection-based AI writing polish, built with **Tauri v2**, **Rust**, and **React/TypeScript**.
 
 ## Features
 
-- **Live 3-word suggestions & prefix autocomplete (0ms offline)** — Combines `harper-core` (`FstDictionary::curated()`, 100k+ English words), a KBBI-filtered Indonesian dictionary (~10k words), and casual chat skip rules.
+- **Live 3-word suggestions & prefix autocomplete (0ms offline)** — Uses a compact 134k+ English word list (derived from [Harper's](https://github.com/Automattic/harper) Apache-2.0 dictionary, zero heavy AST overhead), a KBBI-filtered Indonesian dictionary (~10k words), and casual chat skip rules.
 - **Offline grammar catches** — Instant `a`/`an` vowel-sound correction (`a email` → `an email`) and duplicate-word cleanup (`the the` → `the`).
 - **Auto-Fix toggle (default OFF)** — Automatically fixes confident typos on Space/punctuation; press `Backspace` right after to revert.
 - **Local learning & Custom Dictionary** — Passively learns personal vocabulary and word pairs (stored locally in `%APPDATA%\Neat\learned.json`), plus an editable `custom_words.txt` (`word` to allow, `typo=fix` to replace). Optional **AI Learn** classifies unknown words from sentences in the background using your own Gemini key.
