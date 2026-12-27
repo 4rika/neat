@@ -86,32 +86,32 @@ const fn rgb(r: u8, g: u8, b: u8) -> u32 {
 
 const PALETTE_LIGHT: Palette = Palette {
     dark: false,
-    bg: rgb(0xFF, 0xFD, 0xF9),
-    well: rgb(0xF3, 0xF0, 0xEA),
-    border: rgb(0xDC, 0xD7, 0xCE),
-    hover: rgb(0xEA, 0xE5, 0xDC),
-    text: rgb(0x1F, 0x1D, 0x1A),
-    muted: rgb(0x6D, 0x67, 0x5E),
-    accent: rgb(0x0F, 0x8A, 0x65),
-    accent_hover: rgb(0x0B, 0x73, 0x54),
+    bg: rgb(0xFF, 0xFF, 0xFF),
+    well: rgb(0xF7, 0xF6, 0xF3),
+    border: rgb(0xE2, 0xDF, 0xD9),
+    hover: rgb(0xEF, 0xED, 0xE8),
+    text: rgb(0x20, 0x1F, 0x1D),
+    muted: rgb(0x62, 0x5F, 0x59),
+    accent: rgb(0x0C, 0x6E, 0x50),
+    accent_hover: rgb(0x09, 0x59, 0x40),
     on_accent: rgb(0xFF, 0xFF, 0xFF),
-    danger: rgb(0xC9, 0x3B, 0x3B),
-    badge_bg: rgb(0xE8, 0xE3, 0xDA),
+    danger: rgb(0xB4, 0x23, 0x23),
+    badge_bg: rgb(0xEF, 0xED, 0xE8),
 };
 
 const PALETTE_DARK: Palette = Palette {
     dark: true,
-    bg: rgb(0x23, 0x22, 0x1F),
-    well: rgb(0x18, 0x17, 0x15),
-    border: rgb(0x3B, 0x38, 0x33),
-    hover: rgb(0x30, 0x2D, 0x28),
-    text: rgb(0xF1, 0xEE, 0xE9),
-    muted: rgb(0xA6, 0x9F, 0x94),
-    accent: rgb(0x34, 0xB8, 0x8E),
-    accent_hover: rgb(0x45, 0xC7, 0x9D),
-    on_accent: rgb(0x10, 0x1B, 0x17),
-    danger: rgb(0xF0, 0x6D, 0x6D),
-    badge_bg: rgb(0x2E, 0x2C, 0x27),
+    bg: rgb(0x1F, 0x1F, 0x1D),
+    well: rgb(0x16, 0x16, 0x15),
+    border: rgb(0x34, 0x33, 0x2F),
+    hover: rgb(0x2A, 0x29, 0x26),
+    text: rgb(0xEB, 0xE9, 0xE4),
+    muted: rgb(0x9F, 0x9B, 0x93),
+    accent: rgb(0x54, 0xBA, 0x95),
+    accent_hover: rgb(0x69, 0xC9, 0xA6),
+    on_accent: rgb(0x0E, 0x1C, 0x16),
+    danger: rgb(0xE5, 0x73, 0x73),
+    badge_bg: rgb(0x2A, 0x29, 0x26),
 };
 
 #[derive(Debug, Clone)]
@@ -574,7 +574,11 @@ fn run_overlay_thread() {
         let orig_proc = if !edit_hwnd.is_null() {
             let p = GetWindowLongPtrW(edit_hwnd, GWLP_WNDPROC);
             SetWindowLongPtrW(edit_hwnd, GWLP_USERDATA, hwnd as isize);
-            SetWindowLongPtrW(edit_hwnd, GWLP_WNDPROC, ask_edit_subclass_proc as isize);
+            SetWindowLongPtrW(
+                edit_hwnd,
+                GWLP_WNDPROC,
+                ask_edit_subclass_proc as *const () as isize,
+            );
             p
         } else {
             0
@@ -860,7 +864,7 @@ fn sync_and_layout(hwnd: HWND) {
                     let edit_h = px(28.0);
                     let go_w = px(44.0);
                     if !edit_hwnd.is_null() {
-                        MoveWindow_safe(
+                        move_window_safe(
                             edit_hwnd,
                             pad + px(8.0),
                             y + px(5.0),
@@ -978,7 +982,7 @@ fn sync_and_layout(hwnd: HWND) {
 }
 
 #[cfg(windows)]
-fn MoveWindow_safe(hwnd: HWND, x: i32, y: i32, w: i32, h: i32) {
+fn move_window_safe(hwnd: HWND, x: i32, y: i32, w: i32, h: i32) {
     use windows_sys::Win32::UI::WindowsAndMessaging::MoveWindow;
     unsafe {
         MoveWindow(hwnd, x, y, w.max(10), h.max(10), 1);
@@ -1263,7 +1267,7 @@ fn paint_overlay(hwnd: HWND) {
                         y += px(5.0);
                         SelectObject(mem_dc, f_note as _);
                         let nrc = RECT { left: pad + px(3.0), top: y, right: w - pad - px(3.0), bottom: y + px(16.0) };
-                        draw_text(mem_dc, note, &nrc, pal.accent, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+                        draw_text(mem_dc, note, &nrc, pal.muted, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
                     }
                     let _ = applied;
                 }

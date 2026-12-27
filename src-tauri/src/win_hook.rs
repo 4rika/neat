@@ -20,17 +20,6 @@ pub struct SuggestPayload {
     pub caret_h: i32,
 }
 
-#[derive(Debug, Clone, serde::Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct SelectPayload {
-    pub visible: bool,
-    pub text: String,
-    pub hwnd: isize,
-    pub x: i32,
-    pub y: i32,
-    pub caret_h: i32,
-}
-
 #[derive(Debug, Clone)]
 pub enum HookEvent {
     Suggest { payload: SuggestPayload, seq: u64 },

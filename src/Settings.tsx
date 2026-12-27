@@ -160,6 +160,7 @@ export function Settings() {
             <button
               key={t.id}
               type="button"
+              aria-pressed={draft.theme === t.id}
               className={draft.theme === t.id ? "active" : ""}
               onClick={() => patch({ theme: t.id })}
             >
@@ -174,6 +175,8 @@ export function Settings() {
           <span className="row-label">Live Suggestion</span>
           <button
             type="button"
+            role="switch"
+            aria-checked={draft.liveSuggest}
             className={`toggle${draft.liveSuggest ? " on" : ""}`}
             aria-label="Live Suggestion"
             onClick={() => patch({ liveSuggest: !draft.liveSuggest })}
@@ -183,6 +186,8 @@ export function Settings() {
           <span className="row-label">Auto-Fix (EN + ID)</span>
           <button
             type="button"
+            role="switch"
+            aria-checked={draft.autoFix}
             className={`toggle${draft.autoFix ? " on" : ""}`}
             aria-label="Auto-Fix"
             onClick={() => patch({ autoFix: !draft.autoFix })}
@@ -192,6 +197,8 @@ export function Settings() {
           <span className="row-label">AI Learn</span>
           <button
             type="button"
+            role="switch"
+            aria-checked={draft.aiLearn}
             className={`toggle${draft.aiLearn ? " on" : ""}`}
             aria-label="AI Learn"
             onClick={() => patch({ aiLearn: !draft.aiLearn })}
@@ -199,11 +206,10 @@ export function Settings() {
         </div>
         <div className="row">
           <span className="row-label">Dictionary</span>
-          <div style={{ display: "flex", gap: 6 }}>
+          <div className="row-actions">
             <button
               type="button"
-              className="btn"
-              style={{ padding: "4px 9px", fontSize: 12 }}
+              className="btn sm"
               onClick={async () => {
                 try {
                   await invoke("open_custom_dict");
@@ -216,8 +222,7 @@ export function Settings() {
             </button>
             <button
               type="button"
-              className="btn"
-              style={{ padding: "4px 9px", fontSize: 12 }}
+              className="btn sm"
               onClick={async () => {
                 try {
                   const n = await invoke<number>("reload_custom_dict");
@@ -232,8 +237,7 @@ export function Settings() {
             </button>
             <button
               type="button"
-              className="btn"
-              style={{ padding: "4px 9px", fontSize: 12 }}
+              className="btn sm"
               disabled={learnedCount === 0}
               onClick={async () => {
                 try {
@@ -254,6 +258,8 @@ export function Settings() {
           <span className="row-label">Start with Windows</span>
           <button
             type="button"
+            role="switch"
+            aria-checked={draft.autostart}
             className={`toggle${draft.autostart ? " on" : ""}`}
             aria-label="Start with Windows"
             onClick={() => patch({ autostart: !draft.autostart })}

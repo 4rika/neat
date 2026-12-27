@@ -1,99 +1,11 @@
 #[cfg(windows)]
-use windows_sys::Win32::Foundation::{HWND, POINT, RECT};
+use windows_sys::Win32::Foundation::POINT;
 #[cfg(windows)]
-use windows_sys::Win32::Graphics::Gdi::{
-    ClientToScreen, GetMonitorInfoW, MonitorFromPoint, MONITORINFO, MONITOR_DEFAULTTONEAREST,
-};
+use windows_sys::Win32::Graphics::Gdi::ClientToScreen;
 #[cfg(windows)]
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    GetCursorPos, GetForegroundWindow, GetGUIThreadInfo, GetWindowLongW, GetWindowThreadProcessId,
-    SetForegroundWindow, SetWindowLongW, SetWindowPos, GWL_EXSTYLE, GUITHREADINFO, HWND_TOPMOST,
-    SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, WS_EX_APPWINDOW,
-    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT,
+    GetCursorPos, GetForegroundWindow, GetGUIThreadInfo, GetWindowThreadProcessId, GUITHREADINFO,
 };
-
-#[cfg(windows)]
-pub fn init_warm_overlay(hwnd: isize) {
-    let hwnd = hwnd as HWND;
-    unsafe {
-        let ex = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32;
-        // Strip WS_EX_APPWINDOW and set WS_EX_TOOLWINDOW so Alt+Tab never shows this overlay.
-        let next = (ex & !WS_EX_APPWINDOW)
-            | WS_EX_NOACTIVATE
-            | WS_EX_TOOLWINDOW
-            | WS_EX_TOPMOST
-            | WS_EX_TRANSPARENT;
-        SetWindowLongW(hwnd, GWL_EXSTYLE, next as i32);
-        SetWindowPos(
-            hwnd,
-            HWND_TOPMOST,
-            0,
-            0,
-            0,
-            0,
-            SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE | SWP_FRAMECHANGED | SWP_SHOWWINDOW,
-        );
-    }
-}
-
-/// Toggle WS_EX_TRANSPARENT directly so WS_EX_NOACTIVATE / WS_EX_TOOLWINDOW stay intact.
-#[cfg(windows)]
-pub fn set_click_through(hwnd: isize, transparent: bool) {
-    let hwnd = hwnd as HWND;
-    unsafe {
-        let ex = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32;
-        let mut next =
-            (ex & !WS_EX_APPWINDOW) | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_TOPMOST;
-        if transparent {
-            next |= WS_EX_TRANSPARENT;
-        } else {
-            next &= !WS_EX_TRANSPARENT;
-        }
-        if next != ex {
-            SetWindowLongW(hwnd, GWL_EXSTYLE, next as i32);
-            SetWindowPos(
-                hwnd,
-                HWND_TOPMOST,
-                0,
-                0,
-                0,
-                0,
-                SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE | SWP_FRAMECHANGED,
-            );
-        }
-    }
-}
-
-/// Temporarily allow keyboard focus on the overlay (for typing into Ask AI) without showing in Alt+Tab.
-#[cfg(windows)]
-pub fn set_activatable(hwnd: isize, activatable: bool) {
-    let hwnd = hwnd as HWND;
-    unsafe {
-        let ex = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32;
-        let mut next =
-            (ex & !WS_EX_APPWINDOW & !WS_EX_TRANSPARENT) | WS_EX_TOOLWINDOW | WS_EX_TOPMOST;
-        if activatable {
-            next &= !WS_EX_NOACTIVATE;
-        } else {
-            next |= WS_EX_NOACTIVATE;
-        }
-        if next != ex {
-            SetWindowLongW(hwnd, GWL_EXSTYLE, next as i32);
-            SetWindowPos(
-                hwnd,
-                HWND_TOPMOST,
-                0,
-                0,
-                0,
-                0,
-                SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE | SWP_FRAMECHANGED,
-            );
-        }
-        if activatable {
-            SetForegroundWindow(hwnd);
-        }
-    }
-}
 
 #[cfg(windows)]
 thread_local! {
@@ -110,7 +22,9 @@ pub fn init_caret_thread() {
     use windows::Win32::UI::Accessibility::{CUIAutomation, IUIAutomation};
     unsafe {
         let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
-        if let Ok(uia) = CoCreateInstance::<_, IUIAutomation>(&CUIAutomation, None, CLSCTX_INPROC_SERVER) {
+        if let Ok(uia) =
+            CoCreateInstance::<_, IUIAutomation>(&CUIAutomation, None, CLSCTX_INPROC_SERVER)
+        {
             UIA_INSTANCE.with(|slot| *slot.borrow_mut() = Some(uia));
         }
     }
@@ -129,7 +43,6 @@ pub fn get_caret_or_cursor_rect() -> (i32, i32, i32) {
             info.cbSize = std::mem::size_of::<GUITHREADINFO>() as u32;
             let has_gui = GetGUIThreadInfo(tid, &mut info) != 0;
 
-            // 1. Classic Win32 caret
             if has_gui && !info.hwndCaret.is_null() {
                 let mut pt = POINT {
                     x: info.rcCaret.left,
@@ -141,7 +54,6 @@ pub fn get_caret_or_cursor_rect() -> (i32, i32, i32) {
                 }
             }
 
-            // 2. MSAA OBJID_CARET (Chrome, Edge, Electron/VS Code/Discord, Word)
             let focus_hwnd = if has_gui && !info.hwndFocus.is_null() {
                 info.hwndFocus
             } else {
@@ -156,13 +68,11 @@ pub fn get_caret_or_cursor_rect() -> (i32, i32, i32) {
                 }
             }
 
-            // 3. Windows UI Automation (Win11 Notepad, modern WinUI/Edge/Chrome textboxes)
             if let Some(rect) = caret_from_uia() {
                 return rect;
             }
         }
 
-        // 4. Last-resort fallback: mouse cursor
         let mut cur = POINT { x: 200, y: 200 };
         GetCursorPos(&mut cur);
         (cur.x, cur.y, 20)
@@ -170,7 +80,7 @@ pub fn get_caret_or_cursor_rect() -> (i32, i32, i32) {
 }
 
 #[cfg(windows)]
-fn caret_from_msaa(hwnd: HWND) -> Option<(i32, i32, i32)> {
+fn caret_from_msaa(hwnd: windows_sys::Win32::Foundation::HWND) -> Option<(i32, i32, i32)> {
     use windows::core::Interface;
     use windows::Win32::Foundation::HWND as WinHWND;
     use windows::Win32::System::Variant::VARIANT;
@@ -217,8 +127,8 @@ fn caret_from_uia() -> Option<(i32, i32, i32)> {
         unsafe {
             let elem = uia.GetFocusedElement().ok()?;
 
-            // Prefer TextPattern2::GetCaretRange
-            if let Ok(tp2) = elem.GetCurrentPatternAs::<IUIAutomationTextPattern2>(UIA_TextPattern2Id) {
+            if let Ok(tp2) = elem.GetCurrentPatternAs::<IUIAutomationTextPattern2>(UIA_TextPattern2Id)
+            {
                 let mut is_active = windows::core::BOOL(0);
                 if let Ok(range) = tp2.GetCaretRange(&mut is_active) {
                     if let Ok(sa) = range.GetBoundingRectangles() {
@@ -229,7 +139,6 @@ fn caret_from_uia() -> Option<(i32, i32, i32)> {
                 }
             }
 
-            // Fallback to TextPattern::GetSelection
             if let Ok(tp) = elem.GetCurrentPatternAs::<IUIAutomationTextPattern>(UIA_TextPatternId) {
                 if let Ok(sel) = tp.GetSelection() {
                     if sel.Length().unwrap_or(0) > 0 {
@@ -270,7 +179,11 @@ unsafe fn first_rect_from_safearray(
             let top = *ptr.add(1);
             let height = *ptr.add(3);
             if (left != 0.0 || top != 0.0) && height > 0.0 && height < 120.0 {
-                out = Some((left.round() as i32, top.round() as i32, (height.round() as i32).clamp(16, 48)));
+                out = Some((
+                    left.round() as i32,
+                    top.round() as i32,
+                    (height.round() as i32).clamp(16, 48),
+                ));
             }
         }
         let _ = SafeArrayUnlock(sa);
@@ -279,86 +192,9 @@ unsafe fn first_rect_from_safearray(
     out
 }
 
-/// Place the warm overlay snugly above `(anchor_x, anchor_y)`, DPI-scaled and monitor-clamped.
-#[cfg(windows)]
-pub fn position_overlay(
-    hwnd: isize,
-    anchor_x: i32,
-    anchor_y: i32,
-    caret_h: i32,
-    logical_w: i32,
-    logical_h: i32,
-    word_chars: usize,
-) {
-    use windows::Win32::Foundation::HWND as WinHWND;
-    use windows::Win32::UI::HiDpi::GetDpiForWindow;
-
-    let hwnd_sys = hwnd as HWND;
-    unsafe {
-        let dpi = GetDpiForWindow(WinHWND(hwnd_sys));
-        let scale = if dpi > 0 { dpi as f32 / 96.0 } else { 1.0 };
-        let width = (logical_w as f32 * scale).round() as i32;
-        let height = (logical_h as f32 * scale).round() as i32;
-
-        let pt = POINT {
-            x: anchor_x,
-            y: anchor_y,
-        };
-        let mon = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
-        let mut mi: MONITORINFO = std::mem::zeroed();
-        mi.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
-        let work = if GetMonitorInfoW(mon, &mut mi) != 0 {
-            mi.rcWork
-        } else {
-            RECT {
-                left: 0,
-                top: 0,
-                right: 1920,
-                bottom: 1080,
-            }
-        };
-
-        // Shift slightly left over the word being typed so the pill sits right above it.
-        let word_shift = ((word_chars.min(12) as f32) * 7.5 * scale).round() as i32;
-        let gap = (3.0 * scale).round() as i32;
-
-        let mut x = anchor_x - word_shift - (6.0 * scale).round() as i32;
-        let mut y = anchor_y - height - gap;
-        if y < work.top + 4 {
-            // Drop snugly just below the current line if near top of screen.
-            y = anchor_y + caret_h + gap;
-        }
-        if x + width > work.right - 6 {
-            x = work.right - width - 6;
-        }
-        if x < work.left + 6 {
-            x = work.left + 6;
-        }
-        if y + height > work.bottom - 6 {
-            y = work.bottom - height - 6;
-        }
-
-        SetWindowPos(
-            hwnd_sys,
-            HWND_TOPMOST,
-            x,
-            y,
-            width,
-            height,
-            SWP_NOACTIVATE | SWP_SHOWWINDOW,
-        );
-    }
-}
-
-#[cfg(not(windows))]
-pub fn init_warm_overlay(_hwnd: isize) {}
-#[cfg(not(windows))]
-pub fn set_click_through(_hwnd: isize, _transparent: bool) {}
-#[cfg(not(windows))]
-pub fn set_activatable(_hwnd: isize, _activatable: bool) {}
 #[cfg(not(windows))]
 pub fn init_caret_thread() {}
 #[cfg(not(windows))]
-pub fn get_caret_or_cursor_rect() -> (i32, i32, i32) { (200, 200, 20) }
-#[cfg(not(windows))]
-pub fn position_overlay(_hwnd: isize, _ax: i32, _ay: i32, _ch: i32, _w: i32, _h: i32, _wc: usize) {}
+pub fn get_caret_or_cursor_rect() -> (i32, i32, i32) {
+    (200, 200, 20)
+}

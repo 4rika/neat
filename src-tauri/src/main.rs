@@ -37,8 +37,8 @@ fn open_settings_window(app: &AppHandle) {
             .map(|g| g.config.clone())
             .unwrap_or_default();
         let bg = match cfg.theme.as_str() {
-            "dark" => tauri::window::Color(25, 24, 22, 255),
-            _ => tauri::window::Color(243, 240, 234, 255),
+            "dark" => tauri::window::Color(22, 22, 21, 255),
+            _ => tauri::window::Color(247, 246, 243, 255),
         };
         let _ = WebviewWindowBuilder::new(
             &app_handle,
