@@ -1,32 +1,34 @@
 :root,
 [data-theme="light"] {
-  --bg: #eeeeec;
-  --surface: #ffffff;
-  --surface-hover: #f5f5f3;
-  --border: rgba(28, 30, 34, 0.12);
-  --text: #1c1e22;
-  --text-muted: #5c626d;
-  --accent: #4c8dff;
-  --accent-hover: #3a7df2;
-  --danger: #d94a4a;
-  --ok: #259c63;
-  --grain: rgba(28, 30, 34, 0.035);
-  --shadow: 0 8px 24px rgba(15, 18, 24, 0.14), 0 1px 3px rgba(15, 18, 24, 0.08);
+  --bg: #f3f0ea;
+  --surface: #fffdf9;
+  --surface-hover: #eae5dc;
+  --border: rgba(31, 29, 26, 0.13);
+  --text: #1f1d1a;
+  --text-muted: #6d675e;
+  --accent: #0f8a65;
+  --accent-hover: #0b7354;
+  --on-accent: #ffffff;
+  --danger: #c93b3b;
+  --ok: #0f8a65;
+  --grain: rgba(31, 29, 26, 0.032);
+  --shadow: 0 8px 24px rgba(31, 29, 26, 0.12), 0 1px 3px rgba(31, 29, 26, 0.07);
 }
 
 [data-theme="dark"] {
-  --bg: #16181c;
-  --surface: #202329;
-  --surface-hover: #282c34;
-  --border: rgba(255, 255, 255, 0.11);
-  --text: #eef1f6;
-  --text-muted: #9aa3b2;
-  --accent: #4c8dff;
-  --accent-hover: #639cff;
-  --danger: #f06565;
-  --ok: #42c987;
-  --grain: rgba(255, 255, 255, 0.03);
-  --shadow: 0 10px 28px rgba(0, 0, 0, 0.48), 0 1px 3px rgba(0, 0, 0, 0.3);
+  --bg: #191816;
+  --surface: #23221f;
+  --surface-hover: #302d28;
+  --border: rgba(241, 238, 233, 0.11);
+  --text: #f1eee9;
+  --text-muted: #a69f94;
+  --accent: #34b88e;
+  --accent-hover: #45c79d;
+  --on-accent: #101b17;
+  --danger: #f06d6d;
+  --ok: #34b88e;
+  --grain: rgba(241, 238, 233, 0.025);
+  --shadow: 0 10px 28px rgba(0, 0, 0, 0.45), 0 1px 3px rgba(0, 0, 0, 0.28);
 }
 
 * {
@@ -290,22 +292,24 @@ body.overlay-mode #root {
 }
 
 .brand-mark {
-  width: 24px;
-  height: 24px;
-  border-radius: 7px;
-  background: #1c1e22;
-  color: #fff;
+  width: 26px;
+  height: 26px;
+  border-radius: 8px;
+  background: #23221f;
+  color: #f6f3ed;
+  border: 1px solid rgba(255, 255, 255, 0.1);
   display: grid;
   place-items: center;
+  font-family: Georgia, "Cambria", serif;
   font-weight: 700;
-  font-size: 13px;
+  font-size: 14px;
   position: relative;
 }
 
 .brand-mark::after {
   content: "";
-  width: 5px;
-  height: 5px;
+  width: 6px;
+  height: 6px;
   border-radius: 99px;
   background: var(--accent);
   position: absolute;
@@ -314,7 +318,8 @@ body.overlay-mode #root {
 }
 
 .brand-name {
-  font-size: 16px;
+  font-family: Georgia, "Cambria", serif;
+  font-size: 18px;
   font-weight: 700;
   letter-spacing: -0.02em;
 }
@@ -342,7 +347,7 @@ body.overlay-mode #root {
 
 .segmented button.active {
   background: var(--accent);
-  color: #fff;
+  color: var(--on-accent);
 }
 
 .card {
@@ -468,7 +473,7 @@ body.overlay-mode #root {
 .btn.primary {
   background: var(--accent);
   border-color: var(--accent);
-  color: #fff;
+  color: var(--on-accent);
 }
 
 .btn.primary:hover:not(:disabled) {
@@ -554,7 +559,7 @@ body.overlay-mode #root {
 .toast button {
   border: none;
   background: transparent;
-  color: #7eb0ff;
+  color: #5ee0b7;
   font-weight: 700;
   font-size: 12px;
   cursor: pointer;

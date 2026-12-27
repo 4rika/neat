@@ -3,25 +3,22 @@
 mod config;
 mod dict;
 mod gemini;
+mod native_overlay;
 mod win_hook;
 mod win_overlay;
 
 use config::{load_config, save_config, sync_autostart, AppConfig};
+use native_overlay::OverlayAction;
 use std::sync::{Arc, Mutex};
 use tauri::menu::{CheckMenuItem, Menu, MenuItem, PredefinedMenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
-use tauri::{AppHandle, Emitter, Manager, RunEvent, WebviewUrl, WebviewWindowBuilder, WindowEvent};
-use win_hook::{HookEvent, SelectPayload, SharedHookState};
+use tauri::{AppHandle, Emitter, Manager, RunEvent, WebviewUrl, WebviewWindowBuilder};
+use win_hook::{HookEvent, SharedHookState};
 
 struct AppState {
     hook: Arc<Mutex<SharedHookState>>,
     live_item: Mutex<Option<CheckMenuItem<tauri::Wry>>>,
     autofix_item: Mutex<Option<CheckMenuItem<tauri::Wry>>>,
-}
-
-fn overlay_hwnd(app: &AppHandle) -> Option<isize> {
-    let win = app.get_webview_window("overlay")?;
-    win.hwnd().ok().map(|h| h.0 as isize)
 }
 
 fn open_settings_window(app: &AppHandle) {
@@ -40,9 +37,8 @@ fn open_settings_window(app: &AppHandle) {
             .map(|g| g.config.clone())
             .unwrap_or_default();
         let bg = match cfg.theme.as_str() {
-            "dark" => tauri::window::Color(22, 24, 28, 255),
-            "light" => tauri::window::Color(238, 238, 236, 255),
-            _ => tauri::window::Color(238, 238, 236, 255),
+            "dark" => tauri::window::Color(25, 24, 22, 255),
+            _ => tauri::window::Color(243, 240, 234, 255),
         };
         let _ = WebviewWindowBuilder::new(
             &app_handle,
@@ -65,7 +61,7 @@ fn sync_tray_checks(app: &AppHandle, cfg: &AppConfig) {
         if let Some(item) = g.as_ref() {
             let _ = item.set_checked(cfg.live_suggest);
         }
-    }
+    };
     if let Ok(g) = st.autofix_item.lock() {
         if let Some(item) = g.as_ref() {
             let _ = item.set_checked(cfg.auto_fix);
@@ -104,6 +100,7 @@ fn save_app_config(
     if let Ok(mut g) = state.hook.lock() {
         g.config = clean.clone();
     }
+    native_overlay::set_theme(&clean.theme);
     sync_tray_checks(&app, &clean);
     let _ = app.emit("config-changed", &clean);
     Ok(clean)
@@ -120,6 +117,7 @@ fn reset_app_config(
     if let Ok(mut g) = state.hook.lock() {
         g.config = defaults.clone();
     }
+    native_overlay::set_theme(&defaults.theme);
     sync_tray_checks(&app, &defaults);
     let _ = app.emit("config-changed", &defaults);
     Ok(defaults)
@@ -133,91 +131,6 @@ async fn test_gemini_key(api_key: String, model: String) -> Result<String, Strin
 #[tauri::command]
 async fn list_gemini_models(api_key: String) -> Result<Vec<String>, String> {
     gemini::list_models(&api_key).await
-}
-
-#[tauri::command]
-async fn run_ai_action(
-    state: tauri::State<'_, AppState>,
-    mode: String,
-    text: String,
-    custom_prompt: Option<String>,
-) -> Result<gemini::AiResult, String> {
-    let (api_key, model) = {
-        let g = state
-            .hook
-            .lock()
-            .map_err(|_| "State unavailable.".to_string())?;
-        (g.config.gemini_api_key.clone(), g.config.gemini_model.clone())
-    };
-    gemini::transform_text(&api_key, &model, &mode, &text, custom_prompt.as_deref()).await
-}
-
-#[tauri::command]
-fn set_overlay_activatable(app: AppHandle, activatable: bool) {
-    if let Some(hwnd) = overlay_hwnd(&app) {
-        win_overlay::set_activatable(hwnd, activatable);
-    }
-}
-
-#[tauri::command]
-fn undo_replacement(app: AppHandle, hwnd: isize) {
-    if let Some(oh) = overlay_hwnd(&app) {
-        win_overlay::set_activatable(oh, false);
-        win_overlay::set_click_through(oh, true);
-    }
-    win_hook::set_select_open(false);
-    std::thread::spawn(move || {
-        win_hook::undo_in_target(hwnd);
-    });
-}
-
-#[tauri::command]
-fn accept_suggestion(app: AppHandle, original: String, replacement: String) {
-    if let Some(hwnd) = overlay_hwnd(&app) {
-        win_overlay::set_click_through(hwnd, true);
-    }
-    win_hook::apply_accepted_suggestion(original, replacement);
-    let _ = app.emit("overlay-hide", ());
-}
-
-#[tauri::command]
-fn apply_replacement(
-    app: AppHandle,
-    state: tauri::State<AppState>,
-    hwnd: isize,
-    text: String,
-) {
-    if let Some(oh) = overlay_hwnd(&app) {
-        win_overlay::set_activatable(oh, false);
-    }
-    win_hook::set_select_open(false);
-    // Passively learn vocabulary from applied AI outputs.
-    if let Ok(mut g) = state.hook.lock() {
-        if g.dict.learn_from_text(&text) {
-            if let Some(json) = g.dict.snapshot_learned_json() {
-                std::thread::spawn(move || dict::write_learned_json(&json));
-            }
-        }
-    }
-    std::thread::spawn(move || {
-        win_hook::replace_selection_with_text(hwnd, &text);
-    });
-}
-
-#[tauri::command]
-fn dismiss_overlay(app: AppHandle) {
-    win_hook::set_select_open(false);
-    win_hook::clear_suggestion_state();
-    if let Some(hwnd) = overlay_hwnd(&app) {
-        win_overlay::set_activatable(hwnd, false);
-        win_overlay::set_click_through(hwnd, true);
-    }
-    let _ = app.emit("overlay-hide", ());
-}
-
-#[tauri::command]
-fn open_settings(app: AppHandle) {
-    open_settings_window(&app);
 }
 
 #[tauri::command]
@@ -317,44 +230,111 @@ fn main() {
 
     let initial_cfg = load_config();
     let app_handle_slot: Arc<Mutex<Option<AppHandle>>> = Arc::new(Mutex::new(None));
+    let slot_for_overlay = app_handle_slot.clone();
     let slot_for_hook = app_handle_slot.clone();
 
-    let hook_state = win_hook::start_hook(initial_cfg.clone(), move |ev, text_opt| {
-        let Some(app) = slot_for_hook.lock().ok().and_then(|g| g.clone()) else {
+    // Start the zero-WebView2 native Win32 overlay first (~1-2 MB RAM).
+    native_overlay::start_overlay(initial_cfg.theme.clone(), move |action| {
+        let Some(app) = slot_for_overlay.lock().ok().and_then(|g| g.clone()) else {
             return;
         };
-        let ui_app = app.clone();
-        match ev {
-            HookEvent::Suggest { payload, .. } => {
-                let _ = app.run_on_main_thread(move || {
-                    if let Some(hwnd) = overlay_hwnd(&ui_app) {
-                        win_overlay::position_overlay(
-                            hwnd,
-                            payload.x,
-                            payload.y,
-                            payload.caret_h,
-                            440,
-                            42,
-                            payload.original.chars().count(),
-                        );
-                        win_overlay::set_click_through(hwnd, false);
-                    }
-                    let _ = ui_app.emit("overlay-suggest", payload);
+        match action {
+            OverlayAction::AcceptSuggest {
+                original,
+                replacement,
+            } => {
+                win_hook::apply_accepted_suggestion(original, replacement);
+            }
+            OverlayAction::RunAi {
+                mode,
+                text,
+                custom_prompt,
+            } => {
+                let app_clone = app.clone();
+                tauri::async_runtime::spawn(async move {
+                    let (api_key, model) = {
+                        let st = app_clone.state::<AppState>();
+                        let Ok(g) = st.hook.lock() else { return };
+                        (g.config.gemini_api_key.clone(), g.config.gemini_model.clone())
+                    };
+                    let res = gemini::transform_text(
+                        &api_key,
+                        &model,
+                        &mode,
+                        &text,
+                        custom_prompt.as_deref(),
+                    )
+                    .await
+                    .map(|r| (r.text, r.note));
+                    native_overlay::set_ai_result(res);
                 });
             }
+            OverlayAction::ApplyText { hwnd, text } => {
+                win_hook::set_select_open(false);
+                // Passively learn vocabulary from applied AI outputs.
+                if let Ok(mut g) = app.state::<AppState>().hook.lock() {
+                    if g.dict.learn_from_text(&text) {
+                        if let Some(json) = g.dict.snapshot_learned_json() {
+                            std::thread::spawn(move || dict::write_learned_json(&json));
+                        }
+                    }
+                }
+                std::thread::spawn(move || {
+                    win_hook::replace_selection_with_text(hwnd, &text);
+                    std::thread::sleep(std::time::Duration::from_millis(3500));
+                    native_overlay::hide();
+                });
+            }
+            OverlayAction::Undo { hwnd } => {
+                win_hook::set_select_open(false);
+                std::thread::spawn(move || {
+                    win_hook::undo_in_target(hwnd);
+                });
+            }
+            OverlayAction::OpenSettings => {
+                win_hook::set_select_open(false);
+                open_settings_window(&app);
+            }
+            OverlayAction::Dismiss => {
+                win_hook::set_select_open(false);
+                win_hook::clear_suggestion_state();
+            }
+        }
+    });
+
+    // Give the overlay thread a moment to create its HWND for mouse outside-click hit-testing.
+    for _ in 0..20 {
+        let oh = native_overlay::overlay_hwnd();
+        if oh != 0 {
+            win_hook::set_overlay_hwnd(oh);
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+
+    let hook_state = win_hook::start_hook(initial_cfg.clone(), move |ev, text_opt| {
+        let oh = native_overlay::overlay_hwnd();
+        if oh != 0 {
+            win_hook::set_overlay_hwnd(oh);
+        }
+        match ev {
+            HookEvent::Suggest { payload, .. } => {
+                native_overlay::show_suggest(
+                    payload.original,
+                    payload.candidates,
+                    payload.x,
+                    payload.y,
+                    payload.caret_h,
+                );
+            }
             HookEvent::SelectIndex(idx) => {
-                let _ = app.emit("overlay-suggest-index", idx);
+                native_overlay::set_suggest_index(idx);
             }
             HookEvent::HideSuggest
             | HookEvent::DismissAll
             | HookEvent::AcceptCurrent { .. }
             | HookEvent::AutoFix { .. } => {
-                let _ = app.run_on_main_thread(move || {
-                    if let Some(hwnd) = overlay_hwnd(&ui_app) {
-                        win_overlay::set_click_through(hwnd, true);
-                    }
-                    let _ = ui_app.emit("overlay-hide", ());
-                });
+                native_overlay::hide();
             }
             HookEvent::SelectAll {
                 hwnd,
@@ -364,27 +344,13 @@ fn main() {
                 ..
             } => {
                 if let Some(text) = text_opt {
-                    let _ = app.run_on_main_thread(move || {
-                        if let Some(oh) = overlay_hwnd(&ui_app) {
-                            win_overlay::position_overlay(oh, x, y, caret_h, 400, 285, 0);
-                            win_overlay::set_click_through(oh, false);
-                        }
-                        let _ = ui_app.emit(
-                            "overlay-select",
-                            SelectPayload {
-                                visible: true,
-                                text,
-                                hwnd,
-                                x,
-                                y,
-                                caret_h,
-                            },
-                        );
-                    });
+                    native_overlay::show_select(text, hwnd, x, y, caret_h);
                 }
             }
             HookEvent::AiLearn { sentence, unknowns } => {
-                let app_clone = app.clone();
+                let Some(app_clone) = slot_for_hook.lock().ok().and_then(|g| g.clone()) else {
+                    return;
+                };
                 tauri::async_runtime::spawn(async move {
                     let (api_key, model) = {
                         let st = app_clone.state::<AppState>();
@@ -422,13 +388,6 @@ fn main() {
             reset_app_config,
             test_gemini_key,
             list_gemini_models,
-            run_ai_action,
-            set_overlay_activatable,
-            accept_suggestion,
-            apply_replacement,
-            undo_replacement,
-            dismiss_overlay,
-            open_settings,
             open_custom_dict,
             reload_custom_dict,
             get_learned_count,
@@ -440,12 +399,6 @@ fn main() {
                 *slot = Some(handle.clone());
             }
 
-            if let Some(hwnd) = overlay_hwnd(&handle) {
-                win_overlay::init_warm_overlay(hwnd);
-                win_hook::set_overlay_hwnd(hwnd);
-            }
-
-            // Build system tray menu.
             let cfg = load_config();
             let open_item = MenuItem::with_id(app, "settings", "Settings", true, None::<&str>)?;
             let live_item = CheckMenuItem::with_id(
@@ -536,20 +489,12 @@ fn main() {
             #[cfg(windows)]
             spawn_wake_listener(handle.clone());
 
-            // Open Settings on first run when API key is empty so the user sees it immediately.
+            // Open Settings on first run when API key is empty.
             if cfg.gemini_api_key.trim().is_empty() {
                 open_settings_window(&handle);
             }
 
             Ok(())
-        })
-        .on_window_event(|window, event| {
-            // Let Settings close & destroy cleanly to free WebView2 RAM; keep tray alive.
-            if window.label() == "overlay" {
-                if let WindowEvent::CloseRequested { api, .. } = event {
-                    api.prevent_close();
-                }
-            }
         })
         .build(tauri::generate_context!())
         .expect("error building Neat");
