@@ -1,0 +1,39 @@
+# Dependencies
+node_modules/
+.pnpm-store/
+
+# Build outputs
+dist/
+build/
+target/
+src-tauri/target/
+src-tauri/gen/
+
+# Packaged installers & archives
+*.exe
+*.msi
+*.apk
+*.zip
+*.tar.gz
+
+# Secrets & local env
+.env
+.env.*
+*.pem
+*.key
+*.jks
+*.keystore
+client_secret*.json
+service-account*.json
+
+# Local runtime data
+config.json
+learned.json
+custom_words.txt
+
+# OS / Editor
+.DS_Store
+Thumbs.db
+*.log
+.vscode/
+.idea/

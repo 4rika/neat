@@ -1,0 +1,1242 @@
+use crate::config::AppConfig;
+use crate::dict::{Dictionary, Suggestion};
+use crate::win_overlay;
+use std::sync::atomic::{AtomicIsize, AtomicU64, Ordering};
+use std::sync::mpsc::{self, Sender};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::thread;
+use std::time::{Duration, Instant};
+
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SuggestPayload {
+    pub visible: bool,
+    pub original: String,
+    pub candidates: Vec<String>,
+    pub confident: bool,
+    pub is_typo: bool,
+    pub x: i32,
+    pub y: i32,
+    pub caret_h: i32,
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SelectPayload {
+    pub visible: bool,
+    pub text: String,
+    pub hwnd: isize,
+    pub x: i32,
+    pub y: i32,
+    pub caret_h: i32,
+}
+
+#[derive(Debug, Clone)]
+pub enum HookEvent {
+    Suggest { payload: SuggestPayload, seq: u64 },
+    SelectIndex(usize),
+    HideSuggest,
+    SelectAll { hwnd: isize, x: i32, y: i32, caret_h: i32, release_alt: bool },
+    DismissAll,
+    AcceptCurrent { original: String, replacement: String },
+    AutoFix { original: String, replacement: String, delim: char },
+    RevertAutoFix { original: String, replacement: String, delim: char },
+    FlushLearned(String),
+    AiLearn { sentence: String, unknowns: Vec<String> },
+}
+
+pub struct SharedHookState {
+    pub config: AppConfig,
+    pub dict: Dictionary,
+    pub current_word: String,
+    pub prev_word: Option<String>,
+    /// Recent words separated by spaces on the current line so Backspace across a space stays in sync.
+    pub line_words: Vec<String>,
+    pub just_spaced: bool,
+    pub active_suggestion: Option<Suggestion>,
+    pub selected_idx: usize,
+    pub user_picked_pill: bool,
+    pub last_autofix: Option<(String, String, char)>,
+    pub select_open: bool,
+    pub own_pid: u32,
+    pub last_fg: isize,
+    pub recent_words: Vec<String>,
+    pub unknown_words: Vec<String>,
+    pub last_ai_learn: Instant,
+}
+
+static HOOK_STATE: OnceLock<Arc<Mutex<SharedHookState>>> = OnceLock::new();
+static HOOK_TX: OnceLock<Sender<HookEvent>> = OnceLock::new();
+static SUGGEST_SEQ: AtomicU64 = AtomicU64::new(0);
+static OVERLAY_HWND: AtomicIsize = AtomicIsize::new(0);
+
+pub fn set_overlay_hwnd(hwnd: isize) {
+    OVERLAY_HWND.store(hwnd, Ordering::Relaxed);
+}
+
+const BLOCKED_APPS: &[&str] = &[
+    "explorer.exe",
+    "cmd.exe",
+    "powershell.exe",
+    "pwsh.exe",
+    "windowsterminal.exe",
+    "conhost.exe",
+    "wt.exe",
+    "keepass.exe",
+    "keepassxc.exe",
+    "bitwarden.exe",
+    "1password.exe",
+];
+
+pub fn start_hook<F>(config: AppConfig, on_event: F) -> Arc<Mutex<SharedHookState>>
+where
+    F: Fn(HookEvent, Option<String>) + Send + 'static,
+{
+    let state = Arc::new(Mutex::new(SharedHookState {
+        config,
+        dict: Dictionary::load(),
+        current_word: String::new(),
+        prev_word: None,
+        line_words: Vec::with_capacity(24),
+        just_spaced: false,
+        active_suggestion: None,
+        selected_idx: 0,
+        user_picked_pill: false,
+        last_autofix: None,
+        select_open: false,
+        own_pid: std::process::id(),
+        last_fg: 0,
+        recent_words: Vec::with_capacity(16),
+        unknown_words: Vec::with_capacity(8),
+        last_ai_learn: Instant::now() - Duration::from_secs(60),
+    }));
+
+    let _ = HOOK_STATE.set(state.clone());
+    let (tx, rx) = mpsc::channel::<HookEvent>();
+    let _ = HOOK_TX.set(tx);
+
+    // Worker thread executes OS calls off the hook callback with snappy non-blocking debounce
+    // and short caret caching so fast typing stays smooth without hammering cross-process UIA.
+    thread::spawn(move || {
+        win_overlay::init_caret_thread();
+        let mut pending: Option<(SuggestPayload, u64, Instant)> = None;
+        let mut cached_caret: Option<((i32, i32, i32), Instant)> = None;
+
+        loop {
+            let next_ev = if let Some((_, _, due)) = pending {
+                let now = Instant::now();
+                if now >= due {
+                    let (mut payload, seq, _) = pending.take().unwrap();
+                    if SUGGEST_SEQ.load(Ordering::Relaxed) == seq {
+                        let (x, y, h) = match cached_caret {
+                            Some((rect, ts)) if ts.elapsed() < Duration::from_millis(450) => rect,
+                            _ => {
+                                let rect = win_overlay::get_caret_or_cursor_rect();
+                                cached_caret = Some((rect, Instant::now()));
+                                rect
+                            }
+                        };
+                        if SUGGEST_SEQ.load(Ordering::Relaxed) == seq {
+                            payload.x = x;
+                            payload.y = y;
+                            payload.caret_h = h;
+                            on_event(HookEvent::Suggest { payload, seq }, None);
+                        }
+                    }
+                    continue;
+                }
+                match rx.recv_timeout(due - now) {
+                    Ok(ev) => ev,
+                    Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                    Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                }
+            } else {
+                match rx.recv() {
+                    Ok(ev) => ev,
+                    Err(_) => break,
+                }
+            };
+
+            match next_ev {
+                HookEvent::Suggest { payload, seq } => {
+                    // Snappy debounce so the popup keeps up with fast typing smoothly.
+                    let delay_ms = if payload.is_typo { 35 } else { 55 };
+                    pending = Some((payload, seq, Instant::now() + Duration::from_millis(delay_ms)));
+                }
+                HookEvent::HideSuggest | HookEvent::DismissAll => {
+                    pending = None;
+                    cached_caret = None;
+                    on_event(next_ev, None);
+                }
+                HookEvent::AcceptCurrent {
+                    ref original,
+                    ref replacement,
+                } => {
+                    pending = None;
+                    cached_caret = None;
+                    replace_typed_word(original.chars().count(), replacement, Some(' '));
+                    on_event(next_ev, None);
+                }
+                HookEvent::AutoFix {
+                    ref original,
+                    ref replacement,
+                    delim,
+                } => {
+                    pending = None;
+                    cached_caret = None;
+                    replace_typed_word(original.chars().count(), replacement, Some(delim));
+                    on_event(next_ev, None);
+                }
+                HookEvent::RevertAutoFix {
+                    ref original,
+                    ref replacement,
+                    delim,
+                } => {
+                    pending = None;
+                    cached_caret = None;
+                    let remove_len = replacement.chars().count() + 1;
+                    replace_typed_word(remove_len, original, Some(delim));
+                    on_event(next_ev, None);
+                }
+                HookEvent::SelectAll { hwnd, release_alt, .. } => {
+                    pending = None;
+                    cached_caret = None;
+                    if release_alt {
+                        release_alt_keys();
+                        thread::sleep(Duration::from_millis(30));
+                    } else {
+                        thread::sleep(Duration::from_millis(55));
+                    }
+                    let (x, y, caret_h) = win_overlay::get_caret_or_cursor_rect();
+                    if let Some(text) = capture_selected_text() {
+                        if text.trim().len() >= 2 {
+                            if let Some(st) = HOOK_STATE.get() {
+                                if let Ok(mut g) = st.lock() {
+                                    g.select_open = true;
+                                }
+                            }
+                            on_event(
+                                HookEvent::SelectAll {
+                                    hwnd,
+                                    x,
+                                    y,
+                                    caret_h,
+                                    release_alt,
+                                },
+                                Some(text),
+                            );
+                        }
+                    }
+                }
+                HookEvent::FlushLearned(json) => {
+                    crate::dict::write_learned_json(&json);
+                }
+                other => on_event(other, None),
+            }
+        }
+    });
+
+    #[cfg(windows)]
+    thread::spawn(run_windows_hook_loop);
+
+    state
+}
+
+pub fn set_select_open(open: bool) {
+    if let Some(st) = HOOK_STATE.get() {
+        if let Ok(mut g) = st.lock() {
+            g.select_open = open;
+        }
+    }
+}
+
+pub fn clear_suggestion_state() {
+    SUGGEST_SEQ.fetch_add(1, Ordering::Relaxed);
+    if let Some(st) = HOOK_STATE.get() {
+        if let Ok(mut g) = st.lock() {
+            g.current_word.clear();
+            g.active_suggestion = None;
+        }
+    }
+}
+
+pub fn apply_accepted_suggestion(original: String, replacement: String) {
+    SUGGEST_SEQ.fetch_add(1, Ordering::Relaxed);
+    if let Some(st) = HOOK_STATE.get() {
+        if let Ok(mut g) = st.lock() {
+            let prev = g.prev_word.clone();
+            let should_flush = g.dict.learn_word(prev.as_deref(), &replacement);
+            g.prev_word = Some(replacement.clone());
+            g.current_word.clear();
+            g.active_suggestion = None;
+            if should_flush {
+                if let Some(json) = g.dict.snapshot_learned_json() {
+                    if let Some(tx) = HOOK_TX.get() {
+                        let _ = tx.send(HookEvent::FlushLearned(json));
+                    }
+                }
+            }
+        }
+    }
+    if let Some(tx) = HOOK_TX.get() {
+        let _ = tx.send(HookEvent::AcceptCurrent {
+            original,
+            replacement,
+        });
+    }
+}
+
+#[cfg(windows)]
+fn run_windows_hook_loop() {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        DispatchMessageW, GetMessageW, SetWindowsHookExW, TranslateMessage, UnhookWindowsHookEx,
+        MSG, WH_KEYBOARD_LL, WH_MOUSE_LL,
+    };
+
+    unsafe {
+        let kb_hook = SetWindowsHookExW(WH_KEYBOARD_LL, Some(ll_keyboard_proc), std::ptr::null_mut(), 0);
+        if kb_hook.is_null() {
+            return;
+        }
+        let ms_hook = SetWindowsHookExW(WH_MOUSE_LL, Some(ll_mouse_proc), std::ptr::null_mut(), 0);
+        let mut msg: MSG = std::mem::zeroed();
+        while GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) > 0 {
+            TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+        if !ms_hook.is_null() {
+            UnhookWindowsHookEx(ms_hook);
+        }
+        UnhookWindowsHookEx(kb_hook);
+    }
+}
+
+/// Auto-dismiss popups when the user clicks outside Neat's overlay (never blocks clicks).
+#[cfg(windows)]
+unsafe extern "system" fn ll_mouse_proc(code: i32, wparam: usize, lparam: isize) -> isize {
+    use windows_sys::Win32::Foundation::RECT;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        CallNextHookEx, GetWindowRect, MSLLHOOKSTRUCT, WM_LBUTTONDOWN, WM_RBUTTONDOWN,
+    };
+
+    if code >= 0 && (wparam as u32 == WM_LBUTTONDOWN || wparam as u32 == WM_RBUTTONDOWN) {
+        if let (Some(state_arc), Some(tx)) = (HOOK_STATE.get(), HOOK_TX.get()) {
+            let ms = &*(lparam as *const MSLLHOOKSTRUCT);
+            let oh = OVERLAY_HWND.load(Ordering::Relaxed);
+            let inside_overlay = if oh != 0 {
+                let mut rc: RECT = std::mem::zeroed();
+                GetWindowRect(oh as windows_sys::Win32::Foundation::HWND, &mut rc) != 0
+                    && ms.pt.x >= rc.left
+                    && ms.pt.x <= rc.right
+                    && ms.pt.y >= rc.top
+                    && ms.pt.y <= rc.bottom
+            } else {
+                false
+            };
+
+            if !inside_overlay {
+                if let Ok(mut g) = state_arc.try_lock() {
+                    let had_any = g.active_suggestion.is_some() || g.select_open;
+                    g.current_word.clear();
+                    g.line_words.clear();
+                    g.just_spaced = false;
+                    g.active_suggestion = None;
+                    g.selected_idx = 0;
+                    g.user_picked_pill = false;
+                    g.select_open = false;
+                    if had_any {
+                        SUGGEST_SEQ.fetch_add(1, Ordering::Relaxed);
+                        let _ = tx.send(HookEvent::DismissAll);
+                    }
+                }
+            }
+        }
+    }
+
+    CallNextHookEx(std::ptr::null_mut(), code, wparam, lparam)
+}
+
+#[cfg(windows)]
+unsafe extern "system" fn ll_keyboard_proc(code: i32, wparam: usize, lparam: isize) -> isize {
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+        GetAsyncKeyState, VK_A, VK_BACK, VK_CAPITAL, VK_CONTROL, VK_DELETE, VK_DOWN, VK_END,
+        VK_ESCAPE, VK_HOME, VK_LCONTROL, VK_LEFT, VK_LMENU, VK_LSHIFT, VK_LWIN, VK_MENU,
+        VK_OEM_1, VK_OEM_7, VK_OEM_COMMA, VK_OEM_PERIOD, VK_Q, VK_RCONTROL, VK_RETURN, VK_RIGHT,
+        VK_RMENU, VK_RSHIFT, VK_RWIN, VK_SHIFT, VK_SPACE, VK_TAB, VK_UP,
+    };
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        CallNextHookEx, GetForegroundWindow, KBDLLHOOKSTRUCT, LLKHF_INJECTED, WM_KEYDOWN,
+        WM_SYSKEYDOWN,
+    };
+
+    if code < 0 {
+        return CallNextHookEx(std::ptr::null_mut(), code, wparam, lparam);
+    }
+
+    let kb = &*(lparam as *const KBDLLHOOKSTRUCT);
+    // Ignore our own SendInput keystrokes to prevent feedback loops.
+    if (kb.flags & LLKHF_INJECTED) != 0 {
+        return CallNextHookEx(std::ptr::null_mut(), code, wparam, lparam);
+    }
+
+    let is_keydown = wparam as u32 == WM_KEYDOWN || wparam as u32 == WM_SYSKEYDOWN;
+    if !is_keydown {
+        return CallNextHookEx(std::ptr::null_mut(), code, wparam, lparam);
+    }
+
+    let Some(state_arc) = HOOK_STATE.get() else {
+        return CallNextHookEx(std::ptr::null_mut(), code, wparam, lparam);
+    };
+    let Some(tx) = HOOK_TX.get() else {
+        return CallNextHookEx(std::ptr::null_mut(), code, wparam, lparam);
+    };
+
+    let vk = kb.vkCode as u16;
+    // Never dismiss suggestions or clear word buffer when a modifier key (Alt/Shift/Ctrl) is pressed alone!
+    if matches!(
+        vk,
+        VK_SHIFT
+            | VK_LSHIFT
+            | VK_RSHIFT
+            | VK_CONTROL
+            | VK_LCONTROL
+            | VK_RCONTROL
+            | VK_MENU
+            | VK_LMENU
+            | VK_RMENU
+            | VK_CAPITAL
+    ) {
+        return CallNextHookEx(std::ptr::null_mut(), code, wparam, lparam);
+    }
+
+    let ctrl = (GetAsyncKeyState(VK_CONTROL as i32) as u16 & 0x8000) != 0;
+    let shift = (GetAsyncKeyState(VK_SHIFT as i32) as u16 & 0x8000) != 0;
+    let alt = (GetAsyncKeyState(VK_MENU as i32) as u16 & 0x8000) != 0;
+    let win = (GetAsyncKeyState(VK_LWIN as i32) as u16 & 0x8000) != 0
+        || (GetAsyncKeyState(VK_RWIN as i32) as u16 & 0x8000) != 0;
+    let caps = (GetAsyncKeyState(VK_CAPITAL as i32) as u16 & 0x0001) != 0;
+
+    // Ignore blocked apps (Explorer, terminals, password managers, our own Settings window).
+    let fg = GetForegroundWindow();
+    let fg_id = fg as isize;
+    if is_blocked_foreground(fg, state_arc.lock().ok().map(|g| g.own_pid).unwrap_or(0)) {
+        if let Ok(mut g) = state_arc.lock() {
+            let had_any = g.active_suggestion.is_some() || (g.select_open && fg_id != OVERLAY_HWND.load(Ordering::Relaxed));
+            g.current_word.clear();
+            g.line_words.clear();
+            g.just_spaced = false;
+            g.active_suggestion = None;
+            g.last_autofix = None;
+            if had_any {
+                g.select_open = false;
+                SUGGEST_SEQ.fetch_add(1, Ordering::Relaxed);
+                let _ = tx.send(HookEvent::DismissAll);
+            }
+        }
+        return CallNextHookEx(std::ptr::null_mut(), code, wparam, lparam);
+    }
+
+    // Reset word buffer and hide stale popup when user switches foreground apps.
+    if let Ok(mut g) = state_arc.lock() {
+        if g.last_fg != 0 && g.last_fg != fg_id {
+            let had_any = g.active_suggestion.is_some() || g.select_open;
+            g.current_word.clear();
+            g.line_words.clear();
+            g.prev_word = None;
+            g.just_spaced = false;
+            g.active_suggestion = None;
+            g.select_open = false;
+            g.last_autofix = None;
+            if had_any {
+                SUGGEST_SEQ.fetch_add(1, Ordering::Relaxed);
+                let _ = tx.send(HookEvent::DismissAll);
+            }
+        }
+        g.last_fg = fg_id;
+    }
+
+    // Esc dismisses either pill or Ctrl+A popup.
+    if vk == VK_ESCAPE {
+        if let Ok(mut g) = state_arc.lock() {
+            let had_any = g.active_suggestion.is_some() || g.select_open;
+            g.current_word.clear();
+            g.active_suggestion = None;
+            g.select_open = false;
+            if had_any {
+                let _ = tx.send(HookEvent::DismissAll);
+            }
+        }
+        return CallNextHookEx(std::ptr::null_mut(), code, wparam, lparam);
+    }
+
+    // Ctrl+A triggers selection popup on all text (never auto-replaces!).
+    if vk == VK_A && ctrl && !shift && !alt && !win {
+        if let Ok(mut g) = state_arc.lock() {
+            g.current_word.clear();
+            g.active_suggestion = None;
+            g.last_autofix = None;
+        }
+        let _ = tx.send(HookEvent::SelectAll {
+            hwnd: fg as isize,
+            x: 0,
+            y: 0,
+            caret_h: 20,
+            release_alt: false,
+        });
+        return CallNextHookEx(std::ptr::null_mut(), code, wparam, lparam);
+    }
+
+    // Alt+Q triggers the exact same AI popup for ANY mouse-highlighted selection!
+    if vk == VK_Q && alt && !ctrl && !shift && !win {
+        if let Ok(mut g) = state_arc.lock() {
+            g.current_word.clear();
+            g.active_suggestion = None;
+            g.last_autofix = None;
+        }
+        let _ = tx.send(HookEvent::SelectAll {
+            hwnd: fg as isize,
+            x: 0,
+            y: 0,
+            caret_h: 20,
+            release_alt: true,
+        });
+        return 1; // swallow Alt+Q
+    }
+
+    // Alt+1 / Alt+2 / Alt+3 directly picks candidate #1/#2/#3 while suggestions are visible.
+    if alt && !ctrl && !shift && !win && matches!(vk, 0x31 | 0x32 | 0x33) {
+        let idx = (vk - 0x31) as usize;
+        if let Ok(mut g) = state_arc.lock() {
+            if g.active_suggestion
+                .as_ref()
+                .is_some_and(|s| idx < s.candidates.len())
+            {
+                let sug = g.active_suggestion.take().unwrap();
+                let picked = sug.candidates[idx].clone();
+                let prev = g.prev_word.clone();
+                let should_flush = g.dict.learn_word(prev.as_deref(), &picked);
+                g.prev_word = Some(picked.clone());
+                g.line_words.push(picked.clone());
+                g.just_spaced = true;
+                g.current_word.clear();
+                g.last_autofix = None;
+                if should_flush {
+                    if let Some(json) = g.dict.snapshot_learned_json() {
+                        let _ = tx.send(HookEvent::FlushLearned(json));
+                    }
+                }
+                let _ = tx.send(HookEvent::AcceptCurrent {
+                    original: sug.original,
+                    replacement: picked,
+                });
+                return 1; // swallow Alt+digit
+            }
+        }
+    }
+
+    // Any other Ctrl/Alt/Win chord clears word buffer and dismisses popups.
+    if ctrl || alt || win {
+        if let Ok(mut g) = state_arc.lock() {
+            g.current_word.clear();
+            if g.active_suggestion.take().is_some() {
+                let _ = tx.send(HookEvent::HideSuggest);
+            }
+        }
+        return CallNextHookEx(std::ptr::null_mut(), code, wparam, lparam);
+    }
+
+    // Tab accepts the currently highlighted live suggestion ONLY while suggestions are visible.
+    if vk == VK_TAB && !shift {
+        if let Ok(mut g) = state_arc.lock() {
+            if let Some(sug) = g.active_suggestion.take() {
+                let idx = g.selected_idx.min(sug.candidates.len().saturating_sub(1));
+                g.selected_idx = 0;
+                if let Some(picked) = sug.candidates.get(idx).cloned() {
+                    let prev = g.prev_word.clone();
+                    let should_flush = g.dict.learn_word(prev.as_deref(), &picked);
+                    g.prev_word = Some(picked.clone());
+                    g.line_words.push(picked.clone());
+                    g.just_spaced = true;
+                    g.current_word.clear();
+                    g.last_autofix = None;
+                    if should_flush {
+                        if let Some(json) = g.dict.snapshot_learned_json() {
+                            let _ = tx.send(HookEvent::FlushLearned(json));
+                        }
+                    }
+                    let _ = tx.send(HookEvent::AcceptCurrent {
+                        original: sug.original,
+                        replacement: picked,
+                    });
+                    return 1; // swallow Tab
+                }
+            }
+        }
+        return CallNextHookEx(std::ptr::null_mut(), code, wparam, lparam);
+    }
+
+    // Backspace: revert immediate Auto-Fix, step back into previous word across a space, OR pop one letter.
+    if vk == VK_BACK {
+        if let Ok(mut g) = state_arc.lock() {
+            if let Some((orig, repl, delim)) = g.last_autofix.take() {
+                g.current_word.clear();
+                g.active_suggestion = None;
+                let _ = tx.send(HookEvent::RevertAutoFix {
+                    original: orig,
+                    replacement: repl,
+                    delim,
+                });
+                return 1; // swallow Backspace since Revert re-emits original + delim
+            }
+            if g.select_open {
+                g.select_open = false;
+                let _ = tx.send(HookEvent::DismissAll);
+            }
+            if !g.current_word.is_empty() {
+                g.current_word.pop();
+                if g.current_word.is_empty() && !g.line_words.is_empty() {
+                    g.just_spaced = true;
+                }
+            } else if g.just_spaced {
+                // Deleting the trailing space puts caret right back at the end of the previous word.
+                g.just_spaced = false;
+                if let Some(prev) = g.line_words.pop() {
+                    g.current_word = prev;
+                    g.prev_word = g.line_words.last().cloned();
+                }
+            }
+            update_suggestion_locked(&mut g, tx);
+        }
+        return CallNextHookEx(std::ptr::null_mut(), code, wparam, lparam);
+    }
+
+    // Right / Left arrows cycle through suggestion candidates ONLY while a multi-word pill is open.
+    if matches!(vk, VK_RIGHT | VK_LEFT) {
+        if let Ok(mut g) = state_arc.lock() {
+            if let Some(ref sug) = g.active_suggestion {
+                let len = sug.candidates.len().min(3);
+                if len > 1 {
+                    g.selected_idx = if vk == VK_RIGHT {
+                        (g.selected_idx + 1) % len
+                    } else {
+                        (g.selected_idx + len - 1) % len
+                    };
+                    g.user_picked_pill = true;
+                    let _ = tx.send(HookEvent::SelectIndex(g.selected_idx));
+                    return 1; // swallow arrow key while picking a suggestion
+                }
+            }
+        }
+    }
+
+    // Navigation keys clear word buffer and hide suggestion pill.
+    if matches!(
+        vk,
+        VK_LEFT | VK_RIGHT | VK_UP | VK_DOWN | VK_HOME | VK_END | VK_DELETE
+    ) {
+        if let Ok(mut g) = state_arc.lock() {
+            g.current_word.clear();
+            g.line_words.clear();
+            g.just_spaced = false;
+            g.last_autofix = None;
+            if g.active_suggestion.take().is_some() {
+                let _ = tx.send(HookEvent::HideSuggest);
+            }
+        }
+        return CallNextHookEx(std::ptr::null_mut(), code, wparam, lparam);
+    }
+
+    // Check delimiters (Space, Enter, basic punctuation).
+    let delim = match vk {
+        VK_SPACE => Some(' '),
+        VK_RETURN => Some('\r'),
+        VK_OEM_COMMA if !shift => Some(','),
+        VK_OEM_PERIOD if !shift => Some('.'),
+        VK_OEM_1 if shift => Some(':'),
+        VK_OEM_1 if !shift => Some(';'),
+        _ => None,
+    };
+
+    if let Some(d) = delim {
+        if let Ok(mut g) = state_arc.lock() {
+            if g.select_open {
+                g.select_open = false;
+                let _ = tx.send(HookEvent::DismissAll);
+            }
+            SUGGEST_SEQ.fetch_add(1, Ordering::Relaxed);
+            let auto_fix = g.config.auto_fix;
+            let prev_for_lookup = g.prev_word.clone();
+            let sug_opt = g.active_suggestion.take().or_else(|| {
+                if auto_fix && word_is_nonempty(&g.current_word) {
+                    if let Some(ref prev) = prev_for_lookup {
+                        if let Some(gram) = g.dict.check_phrase_grammar(prev, &g.current_word) {
+                            return Some(gram);
+                        }
+                    }
+                    g.dict.suggest(&g.current_word, prev_for_lookup.as_deref())
+                } else {
+                    None
+                }
+            });
+            let picked_from_pill = std::mem::take(&mut g.user_picked_pill);
+            let picked_idx = std::mem::take(&mut g.selected_idx);
+            let word = std::mem::take(&mut g.current_word);
+            let phrase_matches = |sug: &Suggestion| -> bool {
+                sug.original == word
+                    || prev_for_lookup
+                        .as_deref()
+                        .is_some_and(|p| sug.original == format!("{p} {word}"))
+            };
+            // If the user explicitly moved selection in the pill with Left/Right, Space accepts it!
+            if d == ' ' && picked_from_pill {
+                if let Some(ref sug) = sug_opt {
+                    if phrase_matches(sug) {
+                        let idx = picked_idx.min(sug.candidates.len().saturating_sub(1));
+                        if let Some(chosen) = sug.candidates.get(idx).cloned() {
+                            let prev = g.prev_word.clone();
+                            let should_flush = g.dict.learn_word(prev.as_deref(), &chosen);
+                            g.prev_word = Some(chosen.clone());
+                            g.line_words.push(chosen.clone());
+                            g.just_spaced = true;
+                            if should_flush {
+                                if let Some(json) = g.dict.snapshot_learned_json() {
+                                    let _ = tx.send(HookEvent::FlushLearned(json));
+                                }
+                            }
+                            g.last_autofix = Some((sug.original.clone(), chosen.clone(), ' '));
+                            let _ = tx.send(HookEvent::AutoFix {
+                                original: sug.original.clone(),
+                                replacement: chosen,
+                                delim: ' ',
+                            });
+                            return 1;
+                        }
+                    }
+                }
+            }
+            if auto_fix {
+                if let Some(ref sug) = sug_opt {
+                    if sug.confident && phrase_matches(sug) {
+                        if let Some(first) = sug.candidates.first().cloned() {
+                            let prev = g.prev_word.clone();
+                            let should_flush = g.dict.learn_word(prev.as_deref(), &first);
+                            g.prev_word = if d == ' ' { Some(first.clone()) } else { None };
+                            if should_flush {
+                                if let Some(json) = g.dict.snapshot_learned_json() {
+                                    let _ = tx.send(HookEvent::FlushLearned(json));
+                                }
+                            }
+                            g.last_autofix = Some((sug.original.clone(), first.clone(), d));
+                            let _ = tx.send(HookEvent::AutoFix {
+                                original: sug.original.clone(),
+                                replacement: first,
+                                delim: d,
+                            });
+                            return 1; // swallow delimiter; worker replays it after replacement
+                        }
+                    }
+                }
+            }
+            // Read & learn per completed word + feed AI sentence learner when unknown words appear.
+            if !word.is_empty() {
+                let prev = g.prev_word.clone();
+                let is_known = g.dict.is_known_word(&word);
+                if g.dict.learn_word(prev.as_deref(), &word) {
+                    if let Some(json) = g.dict.snapshot_learned_json() {
+                        let _ = tx.send(HookEvent::FlushLearned(json));
+                    }
+                }
+                g.recent_words.push(word.clone());
+                if !is_known
+                    && word.len() >= 3
+                    && !g.unknown_words.iter().any(|u| u.eq_ignore_ascii_case(&word))
+                    && g.unknown_words.len() < 6
+                {
+                    g.unknown_words.push(word.clone());
+                }
+                g.prev_word = if d == ' ' { Some(word.clone()) } else { None };
+                if d == ' ' {
+                    if g.line_words.len() >= 24 {
+                        g.line_words.remove(0);
+                    }
+                    g.line_words.push(word);
+                    g.just_spaced = true;
+                } else {
+                    g.line_words.clear();
+                    g.just_spaced = false;
+                }
+            } else {
+                g.prev_word = None;
+                g.just_spaced = false;
+                if d != ' ' {
+                    g.line_words.clear();
+                }
+            }
+
+            let sentence_ended = matches!(d, '.' | '\r') || g.recent_words.len() >= 14;
+            if sentence_ended {
+                if g.config.ai_learn
+                    && !g.config.gemini_api_key.trim().is_empty()
+                    && !g.unknown_words.is_empty()
+                    && g.last_ai_learn.elapsed() >= Duration::from_secs(25)
+                {
+                    let sentence = g.recent_words.join(" ");
+                    let unknowns = std::mem::take(&mut g.unknown_words);
+                    g.last_ai_learn = Instant::now();
+                    let _ = tx.send(HookEvent::AiLearn { sentence, unknowns });
+                } else {
+                    g.unknown_words.clear();
+                }
+                g.recent_words.clear();
+            }
+
+            g.last_autofix = None;
+            let _ = tx.send(HookEvent::HideSuggest);
+        }
+        return CallNextHookEx(std::ptr::null_mut(), code, wparam, lparam);
+    }
+
+    // ASCII letters (A-Z) and apostrophe.
+    let ch = if (0x41..=0x5A).contains(&vk) {
+        let upper = shift ^ caps;
+        let b = if upper { vk as u8 } else { (vk + 32) as u8 };
+        Some(b as char)
+    } else if vk == VK_OEM_7 && !shift {
+        Some('\'')
+    } else {
+        None
+    };
+
+    if let Some(c) = ch {
+        if let Ok(mut g) = state_arc.lock() {
+            g.last_autofix = None;
+            g.just_spaced = false;
+            if g.select_open {
+                g.select_open = false;
+                let _ = tx.send(HookEvent::DismissAll);
+            }
+            if g.current_word.len() < 28 {
+                g.current_word.push(c);
+            } else {
+                g.current_word.clear();
+            }
+            update_suggestion_locked(&mut g, tx);
+        }
+    } else {
+        // Digits or symbols break the word.
+        if let Ok(mut g) = state_arc.lock() {
+            g.current_word.clear();
+            g.last_autofix = None;
+            if g.active_suggestion.take().is_some() {
+                let _ = tx.send(HookEvent::HideSuggest);
+            }
+        }
+    }
+
+    CallNextHookEx(std::ptr::null_mut(), code, wparam, lparam)
+}
+
+#[cfg(windows)]
+fn word_is_nonempty(s: &str) -> bool {
+    !s.trim().is_empty()
+}
+
+#[cfg(windows)]
+fn update_suggestion_locked(g: &mut SharedHookState, tx: &Sender<HookEvent>) {
+    let seq = SUGGEST_SEQ.fetch_add(1, Ordering::Relaxed) + 1;
+    if !g.config.live_suggest {
+        if g.active_suggestion.take().is_some() {
+            let _ = tx.send(HookEvent::HideSuggest);
+        }
+        return;
+    }
+
+    if g.current_word.len() < 3 {
+        if g.active_suggestion.take().is_some() {
+            let _ = tx.send(HookEvent::HideSuggest);
+        }
+        return;
+    }
+
+    let prev = g.prev_word.as_deref();
+    let grammar_hit = prev.and_then(|p| g.dict.check_phrase_grammar(p, &g.current_word));
+    match grammar_hit.or_else(|| g.dict.suggest(&g.current_word, prev)) {
+        Some(sug) => {
+            g.active_suggestion = Some(sug.clone());
+            g.selected_idx = 0;
+            g.user_picked_pill = false;
+            let _ = tx.send(HookEvent::Suggest {
+                payload: SuggestPayload {
+                    visible: true,
+                    original: sug.original,
+                    candidates: sug.candidates,
+                    confident: sug.confident,
+                    is_typo: sug.is_typo,
+                    x: 0,
+                    y: 0,
+                    caret_h: 20,
+                },
+                seq,
+            });
+        }
+        None => {
+            if g.active_suggestion.take().is_some() {
+                let _ = tx.send(HookEvent::HideSuggest);
+            }
+        }
+    }
+}
+
+#[cfg(windows)]
+fn is_blocked_foreground(hwnd: windows_sys::Win32::Foundation::HWND, own_pid: u32) -> bool {
+    use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::System::Threading::{
+        OpenProcess, QueryFullProcessImageNameW, PROCESS_QUERY_LIMITED_INFORMATION,
+    };
+    use windows_sys::Win32::UI::WindowsAndMessaging::GetWindowThreadProcessId;
+
+    if hwnd.is_null() {
+        return true;
+    }
+    unsafe {
+        let mut pid: u32 = 0;
+        GetWindowThreadProcessId(hwnd, &mut pid);
+        if pid == 0 || pid == own_pid {
+            return true;
+        }
+        let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if handle.is_null() {
+            return false;
+        }
+        let mut buf = [0u16; 260];
+        let mut len = buf.len() as u32;
+        let ok = QueryFullProcessImageNameW(handle, 0, buf.as_mut_ptr(), &mut len);
+        CloseHandle(handle);
+        if ok == 0 || len == 0 {
+            return false;
+        }
+        let full = String::from_utf16_lossy(&buf[..len as usize]);
+        let exe = full
+            .rsplit(['\\', '/'])
+            .next()
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        BLOCKED_APPS.contains(&exe.as_str())
+    }
+}
+
+#[cfg(windows)]
+pub fn replace_typed_word(backspaces: usize, replacement: &str, trailing: Option<char>) {
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+        GetAsyncKeyState, SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP,
+        KEYEVENTF_UNICODE, VK_BACK, VK_LMENU, VK_MENU, VK_RETURN, VK_RMENU,
+    };
+
+    let mut inputs: Vec<INPUT> = Vec::with_capacity((backspaces + replacement.len() + 6) * 2);
+
+    // Release Alt if user triggered via Alt+1/2/3 so VK_BACK never turns into Alt+Backspace (Undo).
+    unsafe {
+        for vk in [VK_LMENU, VK_RMENU, VK_MENU] {
+            if (GetAsyncKeyState(vk as i32) as u16 & 0x8000) != 0 {
+                inputs.push(INPUT {
+                    r#type: INPUT_KEYBOARD,
+                    Anonymous: INPUT_0 {
+                        ki: KEYBDINPUT {
+                            wVk: vk,
+                            wScan: 0,
+                            dwFlags: KEYEVENTF_KEYUP,
+                            time: 0,
+                            dwExtraInfo: 0,
+                        },
+                    },
+                });
+            }
+        }
+    }
+
+    let push_vk = |list: &mut Vec<INPUT>, vk: u16| {
+        list.push(INPUT {
+            r#type: INPUT_KEYBOARD,
+            Anonymous: INPUT_0 {
+                ki: KEYBDINPUT {
+                    wVk: vk,
+                    wScan: 0,
+                    dwFlags: 0,
+                    time: 0,
+                    dwExtraInfo: 0,
+                },
+            },
+        });
+        list.push(INPUT {
+            r#type: INPUT_KEYBOARD,
+            Anonymous: INPUT_0 {
+                ki: KEYBDINPUT {
+                    wVk: vk,
+                    wScan: 0,
+                    dwFlags: KEYEVENTF_KEYUP,
+                    time: 0,
+                    dwExtraInfo: 0,
+                },
+            },
+        });
+    };
+
+    let push_utf16 = |list: &mut Vec<INPUT>, code: u16| {
+        list.push(INPUT {
+            r#type: INPUT_KEYBOARD,
+            Anonymous: INPUT_0 {
+                ki: KEYBDINPUT {
+                    wVk: 0,
+                    wScan: code,
+                    dwFlags: KEYEVENTF_UNICODE,
+                    time: 0,
+                    dwExtraInfo: 0,
+                },
+            },
+        });
+        list.push(INPUT {
+            r#type: INPUT_KEYBOARD,
+            Anonymous: INPUT_0 {
+                ki: KEYBDINPUT {
+                    wVk: 0,
+                    wScan: code,
+                    dwFlags: KEYEVENTF_UNICODE | KEYEVENTF_KEYUP,
+                    time: 0,
+                    dwExtraInfo: 0,
+                },
+            },
+        });
+    };
+
+    for _ in 0..backspaces {
+        push_vk(&mut inputs, VK_BACK);
+    }
+    for u in replacement.encode_utf16() {
+        push_utf16(&mut inputs, u);
+    }
+    if let Some(ch) = trailing {
+        if ch == '\r' || ch == '\n' {
+            push_vk(&mut inputs, VK_RETURN);
+        } else {
+            for u in ch.encode_utf16(&mut [0u16; 2]) {
+                push_utf16(&mut inputs, *u);
+            }
+        }
+    }
+
+    if !inputs.is_empty() {
+        unsafe {
+            SendInput(
+                inputs.len() as u32,
+                inputs.as_ptr(),
+                std::mem::size_of::<INPUT>() as i32,
+            );
+        }
+    }
+}
+
+#[cfg(windows)]
+fn release_alt_keys() {
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+        GetAsyncKeyState, SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP,
+        VK_LMENU, VK_MENU, VK_RMENU,
+    };
+    let mut ups = Vec::new();
+    unsafe {
+        for vk in [VK_LMENU, VK_RMENU, VK_MENU] {
+            if (GetAsyncKeyState(vk as i32) as u16 & 0x8000) != 0 {
+                ups.push(INPUT {
+                    r#type: INPUT_KEYBOARD,
+                    Anonymous: INPUT_0 {
+                        ki: KEYBDINPUT {
+                            wVk: vk,
+                            wScan: 0,
+                            dwFlags: KEYEVENTF_KEYUP,
+                            time: 0,
+                            dwExtraInfo: 0,
+                        },
+                    },
+                });
+            }
+        }
+        if !ups.is_empty() {
+            SendInput(
+                ups.len() as u32,
+                ups.as_ptr(),
+                std::mem::size_of::<INPUT>() as i32,
+            );
+        }
+    }
+}
+
+#[cfg(windows)]
+fn send_ctrl_key(vk: u16) {
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+        SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, VK_CONTROL,
+    };
+    let make = |k: u16, up: bool| INPUT {
+        r#type: INPUT_KEYBOARD,
+        Anonymous: INPUT_0 {
+            ki: KEYBDINPUT {
+                wVk: k,
+                wScan: 0,
+                dwFlags: if up { KEYEVENTF_KEYUP } else { 0 },
+                time: 0,
+                dwExtraInfo: 0,
+            },
+        },
+    };
+    let seq = [
+        make(VK_CONTROL, false),
+        make(vk, false),
+        make(vk, true),
+        make(VK_CONTROL, true),
+    ];
+    unsafe {
+        SendInput(
+            seq.len() as u32,
+            seq.as_ptr(),
+            std::mem::size_of::<INPUT>() as i32,
+        );
+    }
+}
+
+#[cfg(windows)]
+fn read_clipboard_text() -> Option<String> {
+    use windows_sys::Win32::System::DataExchange::{
+        CloseClipboard, GetClipboardData, OpenClipboard,
+    };
+    use windows_sys::Win32::System::Memory::{GlobalLock, GlobalUnlock};
+    const CF_UNICODETEXT: u32 = 13;
+
+    unsafe {
+        if OpenClipboard(std::ptr::null_mut()) == 0 {
+            return None;
+        }
+        let h = GetClipboardData(CF_UNICODETEXT);
+        let result = if !h.is_null() {
+            let ptr = GlobalLock(h) as *const u16;
+            if !ptr.is_null() {
+                let mut len = 0usize;
+                while *ptr.add(len) != 0 {
+                    len += 1;
+                }
+                let slice = std::slice::from_raw_parts(ptr, len);
+                let s = String::from_utf16_lossy(slice);
+                GlobalUnlock(h);
+                Some(s)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        CloseClipboard();
+        result
+    }
+}
+
+#[cfg(windows)]
+fn write_clipboard_text(text: &str) -> bool {
+    use windows_sys::Win32::System::DataExchange::{
+        CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData,
+    };
+    use windows_sys::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
+    const CF_UNICODETEXT: u32 = 13;
+
+    unsafe {
+        if OpenClipboard(std::ptr::null_mut()) == 0 {
+            return false;
+        }
+        EmptyClipboard();
+        let utf16: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
+        let bytes = utf16.len() * 2;
+        let hmem = GlobalAlloc(GMEM_MOVEABLE, bytes);
+        if hmem.is_null() {
+            CloseClipboard();
+            return false;
+        }
+        let dst = GlobalLock(hmem) as *mut u16;
+        if dst.is_null() {
+            CloseClipboard();
+            return false;
+        }
+        std::ptr::copy_nonoverlapping(utf16.as_ptr(), dst, utf16.len());
+        GlobalUnlock(hmem);
+        SetClipboardData(CF_UNICODETEXT, hmem);
+        CloseClipboard();
+        true
+    }
+}
+
+#[cfg(windows)]
+fn capture_selected_text() -> Option<String> {
+    use windows_sys::Win32::System::DataExchange::GetClipboardSequenceNumber;
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::VK_C;
+
+    let prev = read_clipboard_text();
+    let seq_before = unsafe { GetClipboardSequenceNumber() };
+
+    send_ctrl_key(VK_C);
+
+    let mut changed = false;
+    for _ in 0..14 {
+        thread::sleep(Duration::from_millis(16));
+        if unsafe { GetClipboardSequenceNumber() } != seq_before {
+            changed = true;
+            break;
+        }
+    }
+    if !changed {
+        return None;
+    }
+
+    let captured = read_clipboard_text();
+    // Restore original clipboard so Neat never clobbers what the user copied.
+    if let Some(old) = prev {
+        let _ = write_clipboard_text(&old);
+    }
+    captured
+}
+
+#[cfg(windows)]
+pub fn replace_selection_with_text(target_hwnd: isize, text: &str) {
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::VK_V;
+    use windows_sys::Win32::UI::WindowsAndMessaging::SetForegroundWindow;
+
+    let prev = read_clipboard_text();
+    if target_hwnd != 0 {
+        unsafe {
+            SetForegroundWindow(target_hwnd as windows_sys::Win32::Foundation::HWND);
+        }
+    }
+    if write_clipboard_text(text) {
+        thread::sleep(Duration::from_millis(55));
+        send_ctrl_key(VK_V);
+        thread::sleep(Duration::from_millis(110));
+        if let Some(old) = prev {
+            let _ = write_clipboard_text(&old);
+        }
+    }
+}
+
+#[cfg(windows)]
+pub fn undo_in_target(target_hwnd: isize) {
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::VK_Z;
+    use windows_sys::Win32::UI::WindowsAndMessaging::SetForegroundWindow;
+
+    if target_hwnd != 0 {
+        unsafe {
+            SetForegroundWindow(target_hwnd as windows_sys::Win32::Foundation::HWND);
+        }
+    }
+    thread::sleep(Duration::from_millis(45));
+    send_ctrl_key(VK_Z);
+}
+
+#[cfg(not(windows))]
+pub fn replace_typed_word(_backspaces: usize, _replacement: &str, _trailing: Option<char>) {}
+#[cfg(not(windows))]
+pub fn replace_selection_with_text(_target_hwnd: isize, _text: &str) {}
+#[cfg(not(windows))]
+pub fn undo_in_target(_target_hwnd: isize) {}

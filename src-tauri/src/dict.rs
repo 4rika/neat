@@ -1,0 +1,1194 @@
+use harper_core::spell::{
+    suggest_correct_spelling_str, Dictionary as HarperDict, FstDictionary,
+};
+use harper_core::{starts_with_vowel, Dialect, InitialSound};
+use serde::{Deserialize, Serialize};
+use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
+use std::sync::Arc;
+
+const EN_WORDS_RAW: &str = include_str!("../data/en_20k.txt");
+const ID_WORDS_RAW: &str = include_str!("../data/id_words.txt");
+const ID_COMMON_RAW: &str = include_str!("../data/id_common.txt");
+
+// Extra casual Indonesian words so bilingual typing is never flagged as typos.
+const ID_CASUAL: &[&str] = &[
+    "aku", "kamu", "gw", "gue", "lo", "lu", "dia", "kita", "kami", "kalian", "mereka",
+    "yang", "yg", "dan", "dengan", "dgn", "tidak", "gak", "ga", "nggak", "enggak",
+    "udah", "udh", "sudah", "belum", "blm", "bisa", "bs", "mau", "ingin", "akan",
+    "jadi", "jd", "jangan", "jgn", "karena", "krn", "kalau", "klo", "kalo", "klau",
+    "tapi", "tp", "tetapi", "aja", "saja", "banget", "bgt", "biar", "dari", "dr",
+    "sama", "sm", "gimana", "gmn", "kenapa", "knp", "apakah", "apa", "siapa", "kapan",
+    "dimana", "bikin", "kasih", "coba", "tolong", "makasih", "terima", "selamat",
+    "pagi", "siang", "sore", "malam", "besok", "kemarin", "hari", "ini", "itu",
+    "sini", "situ", "sana", "bagus", "oke", "sip", "siap", "ya", "iya", "yuk",
+    "dong", "deh", "sih", "nih", "tuh", "kok", "lah", "mah", "bapak", "ibu", "pak",
+    "bu", "mas", "mbak", "kak", "bang", "bro", "kantor", "surat", "rapat", "jadwal",
+    "kerja", "tugas", "data", "nanti", "dulu", "lagi", "juga", "emang", "memang",
+    "muncul", "ketik", "ngetik", "mengetik", "rapikan", "dirapikan", "pilih",
+    "klik", "pakai", "pake", "langsung", "perbaiki", "betul", "benar", "salah",
+    "munculkan", "btw",
+];
+
+// Curated EN + ID high-frequency typos -> (replacement, confident_for_autofix).
+const TYPO_MAP: &[(&str, &str, bool)] = &[
+    ("teh", "the", true),
+    ("hte", "the", true),
+    ("adn", "and", true),
+    ("nad", "and", true),
+    ("taht", "that", true),
+    ("tath", "that", true),
+    ("wiht", "with", true),
+    ("wtih", "with", true),
+    ("waht", "what", true),
+    ("whta", "what", true),
+    ("jsut", "just", true),
+    ("yuor", "your", true),
+    ("yuo", "you", true),
+    ("ahve", "have", true),
+    ("hvae", "have", true),
+    ("fomr", "from", true),
+    ("thsi", "this", true),
+    ("tihs", "this", true),
+    ("shoudl", "should", true),
+    ("woudl", "would", true),
+    ("coudl", "could", true),
+    ("becuase", "because", true),
+    ("beacuse", "because", true),
+    ("becasue", "because", true),
+    ("recieve", "receive", true),
+    ("receieve", "receive", true),
+    ("beleive", "believe", true),
+    ("seperate", "separate", true),
+    ("definately", "definitely", true),
+    ("definetly", "definitely", true),
+    ("occured", "occurred", true),
+    ("accomodate", "accommodate", true),
+    ("untill", "until", true),
+    ("wich", "which", true),
+    ("whcih", "which", true),
+    ("thier", "their", true),
+    ("freind", "friend", true),
+    ("tommorow", "tomorrow", true),
+    ("tomorow", "tomorrow", true),
+    ("bussiness", "business", true),
+    ("adress", "address", true),
+    ("goverment", "government", true),
+    ("langauge", "language", true),
+    ("langauage", "language", true),
+    ("enviroment", "environment", true),
+    ("mispelled", "misspelled", true),
+    ("neccessary", "necessary", true),
+    ("necesary", "necessary", true),
+    ("sucessful", "successful", true),
+    ("successfull", "successful", true),
+    ("alot", "a lot", true),
+    ("dont", "don't", true),
+    ("doesnt", "doesn't", true),
+    ("didnt", "didn't", true),
+    ("cant", "can't", true),
+    ("wont", "won't", true),
+    ("isnt", "isn't", true),
+    ("arent", "aren't", true),
+    ("wasnt", "wasn't", true),
+    ("werent", "weren't", true),
+    ("hasnt", "hasn't", true),
+    ("havent", "haven't", true),
+    ("shouldnt", "shouldn't", true),
+    ("wouldnt", "wouldn't", true),
+    ("couldnt", "couldn't", true),
+    ("youre", "you're", true),
+    ("theyre", "they're", true),
+    ("thats", "that's", true),
+    ("whats", "what's", true),
+    ("theres", "there's", true),
+    ("ive", "I've", true),
+    ("im", "I'm", false),
+    ("typoe", "typo", true),
+    ("tyep", "type", true),
+    ("mesage", "message", true),
+    ("messaeg", "message", true),
+    ("writting", "writing", true),
+    ("wrting", "writing", true),
+    ("runing", "running", true),
+    ("runnign", "running", true),
+    ("geting", "getting", true),
+    ("comign", "coming", true),
+    ("goign", "going", true),
+    ("doign", "doing", true),
+    ("makign", "making", true),
+    ("somethign", "something", true),
+    ("anythign", "anything", true),
+    ("everthing", "everything", true),
+    ("probally", "probably", true),
+    ("probaly", "probably", true),
+    ("diffrent", "different", true),
+    ("importnat", "important", true),
+    ("impotant", "important", true),
+    ("intresting", "interesting", true),
+    ("exmaple", "example", true),
+    ("exampel", "example", true),
+    ("pleaes", "please", true),
+    ("plase", "please", true),
+    ("thnaks", "thanks", true),
+    ("sory", "sorry", true),
+    ("hlep", "help", true),
+    ("helo", "hello", true),
+    ("wrld", "world", true),
+    ("wrold", "world", true),
+    ("computr", "computer", true),
+    ("keybord", "keyboard", true),
+    ("keybaord", "keyboard", true),
+    ("scren", "screen", true),
+    ("winodws", "Windows", true),
+    ("windwos", "Windows", true),
+    ("probelm", "problem", true),
+    ("porblem", "problem", true),
+    ("suggestoin", "suggestion", true),
+    ("sugestion", "suggestion", true),
+    ("suggeston", "suggestion", true),
+    ("transalte", "translate", true),
+    ("tranlsate", "translate", true),
+    ("corret", "correct", true),
+    ("corect", "correct", true),
+    ("correting", "correcting", true),
+    ("acutal", "actual", true),
+    ("actully", "actually", true),
+    ("acutally", "actually", true),
+    ("realy", "really", true),
+    ("raelly", "really", true),
+    ("alwasy", "always", true),
+    ("alway", "always", true),
+    ("befor", "before", true),
+    ("beofre", "before", true),
+    ("firts", "first", true),
+    ("frist", "first", true),
+    ("thign", "thing", true),
+    ("thigns", "things", true),
+    ("peopel", "people", true),
+    ("poeple", "people", true),
+    ("perosn", "person", true),
+    ("wokr", "work", true),
+    ("owrk", "work", true),
+    ("tiem", "time", true),
+    ("tmie", "time", true),
+    ("knwo", "know", true),
+    ("konw", "know", true),
+    ("thnik", "think", true),
+    ("htink", "think", true),
+    ("liek", "like", true),
+    ("lkie", "like", true),
+    ("godo", "good", true),
+    ("greta", "great", true),
+    ("graet", "great", true),
+    ("mkae", "make", true),
+    ("maek", "make", true),
+    ("tkae", "take", true),
+    ("giev", "give", true),
+    ("loko", "look", true),
+    ("wnat", "want", true),
+    ("watn", "want", true),
+    ("nede", "need", true),
+    ("olny", "only", true),
+    ("onyl", "only", true),
+    ("ebcause", "because", true),
+    ("smae", "same", true),
+    ("aslo", "also", true),
+    ("alos", "also", true),
+    ("wll", "will", true),
+    ("wil", "will", true),
+    ("cannt", "cannot", true),
+    ("donw", "down", true),
+    ("opne", "open", true),
+    ("clsoe", "close", true),
+    ("shwo", "show", true),
+    ("hied", "hide", true),
+    ("seach", "search", true),
+    ("serach", "search", true),
+    ("chekc", "check", true),
+    ("chcek", "check", true),
+    ("fiel", "file", true),
+    ("flie", "file", true),
+    ("fodler", "folder", true),
+    ("floder", "folder", true),
+    ("settigns", "settings", true),
+    ("setings", "settings", true),
+    ("versoin", "version", true),
+    ("updaet", "update", true),
+    ("udpate", "update", true),
+    ("instal", "install", true),
+    ("downlaod", "download", true),
+    ("donwload", "download", true),
+    ("uplaod", "upload", true),
+    ("infromation", "information", true),
+    ("informaiton", "information", true),
+    ("anwer", "answer", true),
+    ("awnser", "answer", true),
+    ("expalin", "explain", true),
+    ("undestand", "understand", true),
+    ("understnad", "understand", true),
+    ("remmeber", "remember", true),
+    ("remeber", "remember", true),
+    ("snetence", "sentence", true),
+    ("sentance", "sentence", true),
+    ("grammer", "grammar", true),
+    ("gramar", "grammar", true),
+    ("speling", "spelling", true),
+    ("speeling", "spelling", true),
+    // Common Indonesian typos
+    ("yagn", "yang", true),
+    ("ygna", "yang", true),
+    ("tiadk", "tidak", true),
+    ("tidka", "tidak", true),
+    ("tdiak", "tidak", true),
+    ("tidaak", "tidak", true),
+    ("sudha", "sudah", true),
+    ("sdauh", "sudah", true),
+    ("sudaah", "sudah", true),
+    ("denagn", "dengan", true),
+    ("dnegna", "dengan", true),
+    ("dengna", "dengan", true),
+    ("utnuk", "untuk", true),
+    ("untku", "untuk", true),
+    ("bsia", "bisa", true),
+    ("kmau", "kamu", true),
+    ("syaa", "saya", true),
+    ("jangna", "jangan", true),
+    ("jagnan", "jangan", true),
+    ("beulm", "belum", true),
+    ("bleum", "belum", true),
+    ("seprti", "seperti", true),
+    ("seperit", "seperti", true),
+    ("sebleum", "sebelum", true),
+    ("skearang", "sekarang", true),
+    ("sekrang", "sekarang", true),
+    ("sekarnag", "sekarang", true),
+    ("selmat", "selamat", true),
+    ("terimaksih", "terimakasih", true),
+    ("terimakasi", "terimakasih", true),
+    ("baahsa", "bahasa", true),
+    ("bahsa", "bahasa", true),
+    ("indonseia", "Indonesia", true),
+    ("indonsia", "Indonesia", true),
+    ("apliaksi", "aplikasi", true),
+    ("apliksi", "aplikasi", true),
+    ("kompuer", "komputer", true),
+    ("pengatruan", "pengaturan", true),
+    ("tampialn", "tampilan", true),
+    ("tulisna", "tulisan", true),
+    ("menegtik", "mengetik", true),
+    ("muncil", "muncul", true),
+    ("munucl", "muncul", true),
+    ("perbakii", "perbaiki", true),
+    ("memebrikan", "memberikan", true),
+    ("mengguanakn", "menggunakan", true),
+    ("benra", "benar", true),
+    ("slaah", "salah", true),
+];
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Suggestion {
+    pub original: String,
+    pub candidates: Vec<String>,
+    /// True only for unambiguous typo corrections (never for prefix predictions).
+    pub confident: bool,
+    pub is_typo: bool,
+}
+
+#[derive(Debug, Default, Clone, Serialize, Deserialize)]
+struct LearnedEntry {
+    display: String,
+    count: u32,
+}
+
+#[derive(Debug, Default, Clone, Serialize, Deserialize)]
+struct LearnedData {
+    /// lowercased word -> display casing + frequency
+    words: HashMap<String, LearnedEntry>,
+    /// "prev\tnext" (lowercased) -> frequency
+    bigrams: HashMap<String, u32>,
+    /// AI-discovered personal typo -> correction rules
+    #[serde(default)]
+    fixes: HashMap<String, String>,
+}
+
+pub struct Dictionary {
+    harper: Arc<FstDictionary>,
+    en_rank: HashMap<String, usize>,
+    id_rank: HashMap<String, usize>,
+    id_skip: HashSet<String>,
+    /// Alphabetically sorted (word, best_rank) for O(log N) prefix autocomplete.
+    prefix_index: Vec<(String, usize)>,
+    typo_map: HashMap<&'static str, (&'static str, bool)>,
+    custom_allow: HashSet<String>,
+    custom_map: HashMap<String, String>,
+    learned: LearnedData,
+    learned_dirty: usize,
+}
+
+pub fn custom_dict_path() -> PathBuf {
+    let base = dirs::config_dir().unwrap_or_else(|| PathBuf::from("."));
+    base.join("Neat").join("custom_words.txt")
+}
+
+pub fn learned_dict_path() -> PathBuf {
+    let base = dirs::config_dir().unwrap_or_else(|| PathBuf::from("."));
+    base.join("Neat").join("learned.json")
+}
+
+pub fn ensure_custom_dict_file() -> Result<PathBuf, String> {
+    let path = custom_dict_path();
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| format!("Failed to create dir: {e}"))?;
+    }
+    if !path.exists() {
+        let template = "\
+# Neat Custom Dictionary (one entry per line)
+# Add a word to skip it:
+#   Tauri
+#   AcmeCorp
+# Or add typo=replacement for custom auto-correction:
+#   gh=GitHub
+";
+        std::fs::write(&path, template).map_err(|e| format!("Failed to create file: {e}"))?;
+    }
+    Ok(path)
+}
+
+impl Dictionary {
+    pub fn load() -> Self {
+        let mut typo_map: HashMap<&'static str, (&'static str, bool)> = HashMap::new();
+        for &(bad, good, conf) in TYPO_MAP {
+            typo_map.insert(bad, (good, conf));
+        }
+
+        let harper = FstDictionary::curated();
+
+        let mut en_rank = HashMap::with_capacity(16_000);
+        // Only keep frequency-ranked English words verified by Harper's curated dictionary
+        // (automatically purges web-crawl typos like "accomodation" from en_20k.txt).
+        for (i, line) in EN_WORDS_RAW.lines().enumerate().take(20_000) {
+            let w = line.trim().to_ascii_lowercase();
+            if w.len() < 2 || !w.is_ascii() || !harper.contains_word_str(&w) {
+                continue;
+            }
+            if let Some(&(_, true)) = typo_map.get(w.as_str()) {
+                continue;
+            }
+            en_rank.entry(w).or_insert(i);
+        }
+
+        let mut id_rank = HashMap::with_capacity(12_000);
+        for (i, line) in ID_WORDS_RAW.lines().enumerate().take(15_000) {
+            let w = line.trim().to_ascii_lowercase();
+            if w.len() < 2 || !w.is_ascii() {
+                continue;
+            }
+            if let Some(&(_, true)) = typo_map.get(w.as_str()) {
+                continue;
+            }
+            id_rank.entry(w).or_insert(i);
+        }
+
+        let mut id_skip = HashSet::with_capacity(1_000);
+        for line in ID_COMMON_RAW.lines() {
+            let w = line.trim().to_ascii_lowercase();
+            if !w.is_empty() {
+                id_skip.insert(w);
+            }
+        }
+        for &w in ID_CASUAL {
+            id_skip.insert(w.to_string());
+        }
+
+        // Build sorted prefix index combining EN + ID words with their best rank.
+        let mut merged: HashMap<String, usize> = HashMap::with_capacity(en_rank.len() + id_rank.len());
+        for (k, &r) in &en_rank {
+            merged.insert(k.clone(), r);
+        }
+        for (k, &r) in &id_rank {
+            merged
+                .entry(k.clone())
+                .and_modify(|cur| *cur = (*cur).min(r))
+                .or_insert(r);
+        }
+        let mut prefix_index: Vec<(String, usize)> = merged.into_iter().collect();
+        prefix_index.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+
+        let learned = load_learned();
+
+        let mut d = Self {
+            harper,
+            en_rank,
+            id_rank,
+            id_skip,
+            prefix_index,
+            typo_map,
+            custom_allow: HashSet::new(),
+            custom_map: HashMap::new(),
+            learned,
+            learned_dirty: 0,
+        };
+        let _ = d.reload_custom();
+        d
+    }
+
+    pub fn reload_custom(&mut self) -> usize {
+        self.custom_allow.clear();
+        self.custom_map.clear();
+        let path = custom_dict_path();
+        let Ok(raw) = std::fs::read_to_string(&path) else {
+            return 0;
+        };
+        for line in raw.lines() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() || trimmed.starts_with('#') {
+                continue;
+            }
+            if let Some((bad, good)) = trimmed.split_once('=') {
+                let k = bad.trim().to_ascii_lowercase();
+                let v = good.trim().to_string();
+                if !k.is_empty() && !v.is_empty() {
+                    self.custom_map.insert(k, v);
+                }
+            } else {
+                self.custom_allow.insert(trimmed.to_ascii_lowercase());
+            }
+        }
+        self.custom_allow.len() + self.custom_map.len()
+    }
+
+    /// Record a word the user typed or accepted so Neat adapts to personal vocabulary and pairs.
+    /// Returns true when the dirty threshold is reached and caller should flush asynchronously.
+    pub fn learn_word(&mut self, prev_word: Option<&str>, word: &str) -> bool {
+        let clean = word.trim();
+        if clean.len() < 3 || clean.len() > 28 {
+            return false;
+        }
+        // Never record anything with digits/symbols (guards passwords, emails, tokens) or ALL-CAPS.
+        if !clean.bytes().all(|b| b.is_ascii_alphabetic() || b == b'\'') {
+            return false;
+        }
+        if clean.bytes().all(|b| b.is_ascii_uppercase()) {
+            return false;
+        }
+        let lower = clean.to_ascii_lowercase();
+        // Don't learn known typos.
+        if self.typo_map.contains_key(lower.as_str()) {
+            return false;
+        }
+
+        let entry = self
+            .learned
+            .words
+            .entry(lower.clone())
+            .or_insert_with(|| LearnedEntry {
+                display: clean.to_string(),
+                count: 0,
+            });
+        entry.count = entry.count.saturating_add(1);
+        // Preserve proper-noun capitalization if user consistently capitalizes it.
+        if clean.bytes().next().is_some_and(|b| b.is_ascii_uppercase()) && entry.count <= 3 {
+            entry.display = clean.to_string();
+        }
+
+        if let Some(prev) = prev_word {
+            let p = prev.trim().to_ascii_lowercase();
+            if p.len() >= 2 && p.bytes().all(|b| b.is_ascii_alphabetic()) {
+                let key = format!("{p}\t{lower}");
+                let c = self.learned.bigrams.entry(key).or_insert(0);
+                *c = c.saturating_add(1);
+            }
+        }
+
+        // Keep memory & disk tiny.
+        if self.learned.words.len() > 5_000 {
+            self.learned.words.retain(|_, v| v.count > 1);
+        }
+        if self.learned.bigrams.len() > 3_000 {
+            self.learned.bigrams.retain(|_, v| *v > 1);
+        }
+
+        self.learned_dirty += 1;
+        self.learned_dirty >= 5
+    }
+
+    /// True if the word is already known (static EN/ID, custom allow, or learned >= 2x).
+    pub fn is_known_word(&self, raw: &str) -> bool {
+        let w = raw.trim();
+        if w.len() < 3 || !w.bytes().all(|b| b.is_ascii_alphabetic() || b == b'\'') {
+            return true;
+        }
+        if w.bytes().all(|b| b.is_ascii_uppercase()) {
+            return true;
+        }
+        let lower = w.to_ascii_lowercase();
+        self.harper.contains_word_str(&lower)
+            || self.en_rank.contains_key(&lower)
+            || self.id_rank.contains_key(&lower)
+            || self.id_skip.contains(&lower)
+            || self.custom_allow.contains(&lower)
+            || self.learned.words.get(&lower).is_some_and(|e| e.count >= 2)
+    }
+
+    /// Absorb words & typo corrections discovered by Gemini from recent user sentences.
+    pub fn apply_ai_learning(
+        &mut self,
+        valid_words: &[String],
+        fixes: &HashMap<String, String>,
+    ) -> bool {
+        let mut changed = false;
+        for w in valid_words {
+            let clean = w.trim();
+            if clean.len() < 3 || clean.len() > 28 {
+                continue;
+            }
+            if !clean.bytes().all(|b| b.is_ascii_alphabetic() || b == b'\'') {
+                continue;
+            }
+            let lower = clean.to_ascii_lowercase();
+            let entry = self
+                .learned
+                .words
+                .entry(lower)
+                .or_insert_with(|| LearnedEntry {
+                    display: clean.to_string(),
+                    count: 0,
+                });
+            // Mark AI-confirmed word immediately trusted (count >= 2).
+            if entry.count < 2 {
+                entry.count = 2;
+                entry.display = clean.to_string();
+                changed = true;
+            }
+        }
+        for (bad, good) in fixes {
+            let k = bad.trim().to_ascii_lowercase();
+            let v = good.trim().to_string();
+            if k.len() >= 3
+                && !v.is_empty()
+                && !k.eq_ignore_ascii_case(&v)
+                && k.bytes().all(|b| b.is_ascii_alphabetic() || b == b'\'')
+                && !self.en_rank.contains_key(&k)
+                && !self.id_rank.contains_key(&k)
+                && !self.id_skip.contains(&k)
+            {
+                if self.learned.fixes.insert(k, v).is_none() {
+                    changed = true;
+                }
+            }
+        }
+        if self.learned.fixes.len() > 1_000 {
+            let keys: Vec<String> = self.learned.fixes.keys().take(200).cloned().collect();
+            for k in keys {
+                self.learned.fixes.remove(&k);
+            }
+        }
+        changed
+    }
+
+    /// Passively learn clean words from an applied AI rewrite/translation.
+    pub fn learn_from_text(&mut self, text: &str) -> bool {
+        let mut changed = false;
+        let mut prev: Option<String> = None;
+        for token in text.split(|c: char| !c.is_ascii_alphabetic() && c != '\'') {
+            if token.len() >= 3 && token.len() <= 28 {
+                let _ = self.learn_word(prev.as_deref(), token);
+                changed = true;
+                prev = Some(token.to_string());
+            } else {
+                prev = None;
+            }
+        }
+        changed
+    }
+
+    pub fn snapshot_learned_json(&mut self) -> Option<String> {
+        self.learned_dirty = 0;
+        serde_json::to_string(&self.learned).ok()
+    }
+
+    pub fn learned_count(&self) -> usize {
+        self.learned.words.len() + self.learned.fixes.len()
+    }
+
+    pub fn clear_learned(&mut self) {
+        self.learned.words.clear();
+        self.learned.bigrams.clear();
+        self.learned.fixes.clear();
+        self.learned_dirty = 0;
+        let _ = std::fs::remove_file(learned_dict_path());
+    }
+
+    fn effective_score(&self, cand_lower: &str, base_rank: usize, prev_lower: Option<&str>) -> i64 {
+        let mut score = base_rank as i64;
+        if let Some(le) = self.learned.words.get(cand_lower) {
+            // Frequent personal words rise sharply to the top.
+            score -= (le.count.min(40) as i64) * 350;
+        }
+        if let Some(prev) = prev_lower {
+            let key = format!("{prev}\t{cand_lower}");
+            if let Some(&bc) = self.learned.bigrams.get(&key) {
+                score -= (bc.min(20) as i64) * 900;
+            }
+        }
+        score
+    }
+
+    fn display_for(&self, original: &str, cand_lower: &str) -> String {
+        if let Some(le) = self.learned.words.get(cand_lower) {
+            if le.display.bytes().any(|b| b.is_ascii_uppercase()) {
+                return le.display.clone();
+            }
+        }
+        apply_case(original, cand_lower)
+    }
+
+    /// Fast 0ms offline grammar checks on `(prev_word, word)`:
+    /// 1) Duplicate consecutive word (`the the` -> `the`)
+    /// 2) English `a`/`an` mismatch using Harper's vowel-sound detector (`a email` -> `an email`, `a hour` -> `an hour`)
+    pub fn check_phrase_grammar(&self, prev: &str, word: &str) -> Option<Suggestion> {
+        let p = prev.trim();
+        let w = word.trim();
+        if p.is_empty() || w.len() < 2 || !w.bytes().all(|b| b.is_ascii_alphabetic()) {
+            return None;
+        }
+        let pl = p.to_ascii_lowercase();
+        let wl = w.to_ascii_lowercase();
+
+        // 1. Duplicate word (skip valid Indonesian reduplications or short interjections like "ha ha").
+        if pl == wl && wl.len() >= 2 && self.harper.contains_word_str(&wl) && !self.id_rank.contains_key(&wl) {
+            return Some(Suggestion {
+                original: format!("{p} {w}"),
+                candidates: vec![p.to_string()],
+                confident: true,
+                is_typo: true,
+            });
+        }
+
+        // 2. Indefinite article a/an mismatch before a known English word (len >= 3).
+        if (pl == "a" || pl == "an") && wl.len() >= 3 && self.harper.contains_word_str(&wl) {
+            let chars: Vec<char> = w.chars().collect();
+            let desired = match starts_with_vowel(&chars, Dialect::American) {
+                Some(InitialSound::Vowel) => Some("an"),
+                Some(InitialSound::Consonant) => Some("a"),
+                _ => None,
+            }?;
+            if desired != pl {
+                let fixed_article = if p.bytes().next().is_some_and(|b| b.is_ascii_uppercase()) {
+                    if desired == "an" { "An" } else { "A" }
+                } else {
+                    desired
+                };
+                return Some(Suggestion {
+                    original: format!("{p} {w}"),
+                    candidates: vec![format!("{fixed_article} {w}")],
+                    confident: true,
+                    is_typo: true,
+                });
+            }
+        }
+
+        None
+    }
+
+    pub fn suggest(&self, raw: &str, prev_word: Option<&str>) -> Option<Suggestion> {
+        let word = raw.trim();
+        if word.len() < 2 || word.len() > 28 {
+            return None;
+        }
+        if !word
+            .bytes()
+            .all(|b| b.is_ascii_alphabetic() || b == b'\'')
+        {
+            return None;
+        }
+        if word.len() >= 2 && word.bytes().all(|b| b.is_ascii_uppercase()) {
+            return None;
+        }
+
+        let lower = word.to_ascii_lowercase();
+        let prev_lower = prev_word
+            .map(|p| p.trim().to_ascii_lowercase())
+            .filter(|p| !p.is_empty());
+
+        // 1. User's custom typo=replacement wins first.
+        if let Some(fix) = self.custom_map.get(&lower) {
+            let replacement = apply_case(word, fix);
+            if replacement != word {
+                return Some(Suggestion {
+                    original: word.to_string(),
+                    candidates: vec![replacement],
+                    confident: true,
+                    is_typo: true,
+                });
+            }
+            return None;
+        }
+        if self.custom_allow.contains(&lower) {
+            return None;
+        }
+
+        // 1b. AI-learned personal typo fixes win next (0ms offline).
+        if let Some(fix) = self.learned.fixes.get(&lower) {
+            let replacement = apply_case(word, fix);
+            if replacement != word {
+                let mut candidates = vec![replacement];
+                self.append_prefix_candidates(word, &lower, prev_lower.as_deref(), &mut candidates, 3);
+                return Some(Suggestion {
+                    original: word.to_string(),
+                    candidates,
+                    confident: true,
+                    is_typo: true,
+                });
+            }
+            return None;
+        }
+
+        // 2. Curated EN + ID typo map wins next.
+        if let Some(&(fix, conf)) = self.typo_map.get(lower.as_str()) {
+            let primary = apply_case(word, fix);
+            if primary != word {
+                let mut candidates = vec![primary];
+                // Fill up to 3 total with prefix or edit-1 neighbors for flexibility.
+                self.append_prefix_candidates(word, &lower, prev_lower.as_deref(), &mut candidates, 3);
+                return Some(Suggestion {
+                    original: word.to_string(),
+                    candidates,
+                    confident: conf,
+                    is_typo: true,
+                });
+            }
+            return None;
+        }
+
+        // 3. Complete valid word check:
+        //    Always stay silent on casual ID, custom allowed, learned >= 2x, or top-1200 common words.
+        //    For rarer short words that are also prefixes of much more common words (e.g. "ama", "trans"),
+        //    still offer predictive prefix completions (never auto-fixed!).
+        let own_rank = self.lookup_rank(&lower).map(|(_, r)| r);
+        let in_harper = self.harper.contains_word_str(&lower);
+        let skip_always = self.id_skip.contains(&lower)
+            || self.learned.words.get(&lower).is_some_and(|e| e.count >= 2)
+            || own_rank.is_some_and(|r| r < 1_200)
+            || (in_harper && lower.len() >= 6);
+        if skip_always {
+            return None;
+        }
+
+        if own_rank.is_some() || in_harper {
+            if lower.len() >= 3 && !lower.contains('\'') {
+                let mut prefix_cands: Vec<String> = Vec::with_capacity(3);
+                self.append_prefix_candidates(word, &lower, prev_lower.as_deref(), &mut prefix_cands, 3);
+                if !prefix_cands.is_empty() {
+                    return Some(Suggestion {
+                        original: word.to_string(),
+                        candidates: prefix_cands,
+                        confident: false,
+                        is_typo: false,
+                    });
+                }
+            }
+            return None;
+        }
+
+        if lower.len() < 3 || lower.contains('\'') {
+            return None;
+        }
+
+        // 4. Predictive prefix autocomplete (e.g., "ama" -> amazing, amaze, amateur).
+        // Fast O(log N) binary search; skip expensive typo search if we already have 3 prefix hits!
+        let mut prefix_cands: Vec<String> = Vec::with_capacity(3);
+        self.append_prefix_candidates(word, &lower, prev_lower.as_deref(), &mut prefix_cands, 3);
+        if prefix_cands.len() >= 3 {
+            return Some(Suggestion {
+                original: word.to_string(),
+                candidates: prefix_cands,
+                confident: false,
+                is_typo: false,
+            });
+        }
+
+        // 5. Typo correction (fast edit-1, then Harper fallback only when needed).
+        let (typo_cands, typo_confident) = self.find_typo_candidates(word, &lower, prev_lower.as_deref());
+
+        if !prefix_cands.is_empty() {
+            let mut out = prefix_cands;
+            for tc in typo_cands {
+                if out.len() >= 3 {
+                    break;
+                }
+                if !out.iter().any(|x| x.eq_ignore_ascii_case(&tc)) {
+                    out.push(tc);
+                }
+            }
+            return Some(Suggestion {
+                original: word.to_string(),
+                candidates: out,
+                confident: false,
+                is_typo: false,
+            });
+        }
+
+        if !typo_cands.is_empty() {
+            return Some(Suggestion {
+                original: word.to_string(),
+                candidates: typo_cands,
+                confident: typo_confident,
+                is_typo: true,
+            });
+        }
+
+        None
+    }
+
+    fn append_prefix_candidates(
+        &self,
+        original: &str,
+        lower: &str,
+        prev_lower: Option<&str>,
+        out: &mut Vec<String>,
+        limit: usize,
+    ) {
+        let mut scored: Vec<(String, i64)> = Vec::new();
+        let mut seen: HashSet<String> = out.iter().map(|s| s.to_ascii_lowercase()).collect();
+
+        // Check personally learned words first (even if not in static EN/ID dicts!).
+        for (w, entry) in &self.learned.words {
+            if w.len() > lower.len() && w.starts_with(lower) && entry.count >= 1 && seen.insert(w.clone()) {
+                let score = self.effective_score(w, 4_000, prev_lower);
+                scored.push((w.clone(), score));
+            }
+        }
+
+        // O(log N) binary search over sorted EN + ID prefix index.
+        let start = self.prefix_index.partition_point(|(w, _)| w.as_str() < lower);
+        for (w, rank) in self.prefix_index[start..].iter().take(160) {
+            if !w.starts_with(lower) {
+                break;
+            }
+            if w.len() == lower.len() {
+                continue;
+            }
+            if seen.insert(w.clone()) {
+                let score = self.effective_score(w, *rank, prev_lower);
+                scored.push((w.clone(), score));
+            }
+        }
+
+        scored.sort_by_key(|&(_, s)| s);
+        for (w, _) in scored {
+            if out.len() >= limit {
+                break;
+            }
+            out.push(self.display_for(original, &w));
+        }
+    }
+
+    fn find_typo_candidates(
+        &self,
+        original: &str,
+        lower: &str,
+        prev_lower: Option<&str>,
+    ) -> (Vec<String>, bool) {
+        let edits1 = generate_edits1(lower);
+        let mut best: Vec<(String, usize, i64)> = Vec::new();
+        let mut seen: HashSet<String> = HashSet::new();
+
+        // 1. Fast local EN + ID + learned edit-1 matches.
+        for cand in &edits1 {
+            if let Some((k, r)) = self.lookup_rank(cand.as_str()) {
+                let key = k.to_string();
+                if seen.insert(key.clone()) {
+                    let s = self.effective_score(&key, r, prev_lower);
+                    best.push((key, r, s));
+                }
+            }
+        }
+
+        // 2. Harper curated 100k+ English spell ranker ONLY when fast edit-1 found nothing
+        // (avoids 30-50ms FST fuzzy scans on every keystroke while still catching long/rare typos!).
+        let mut has_harper_primary = false;
+        if best.is_empty() && lower.len() >= 5 {
+            let max_dist = if lower.len() >= 8 { 2 } else { 1 };
+            let harper_hits = suggest_correct_spelling_str(original, 16, max_dist, &*self.harper);
+            has_harper_primary = !harper_hits.is_empty();
+            for (idx, h) in harper_hits.into_iter().enumerate() {
+                let hl = h.to_ascii_lowercase();
+                if hl == lower || !hl.bytes().all(|b| b.is_ascii_alphabetic() || b == b'\'' || b == b' ') {
+                    continue;
+                }
+                if seen.insert(hl.clone()) {
+                    let base_r = self
+                        .en_rank
+                        .get(&hl)
+                        .copied()
+                        .unwrap_or(5_500 + idx * 450);
+                    let s = self.effective_score(&hl, base_r, prev_lower);
+                    best.push((hl, base_r, s));
+                }
+            }
+        }
+
+        let from_edit1 = !best.is_empty();
+        if best.is_empty() && lower.len() >= 5 {
+            'outer: for e1 in edits1.iter().take(120) {
+                for cand in generate_edits1(e1) {
+                    if let Some((k, r)) = self.lookup_rank(cand.as_str()) {
+                        let key = k.to_string();
+                        if seen.insert(key.clone()) {
+                            let s = self.effective_score(&key, r, prev_lower);
+                            best.push((key, r, s));
+                            if best.len() >= 8 {
+                                break 'outer;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if best.is_empty() {
+            return (Vec::new(), false);
+        }
+
+        best.sort_by_key(|&(_, _, score)| score);
+        let top_rank = best[0].1;
+        let confident = if (from_edit1 || has_harper_primary) && lower.len() >= 4 {
+            match best.get(1) {
+                None => top_rank < 6_500,
+                Some(&(_, second_rank, _)) => {
+                    top_rank < 2_500 && second_rank > top_rank.saturating_mul(3) + 400
+                }
+            }
+        } else {
+            false
+        };
+
+        let cands = best
+            .into_iter()
+            .take(3)
+            .map(|(k, _, _)| self.display_for(original, &k))
+            .collect();
+        (cands, confident)
+    }
+
+    fn lookup_rank(&self, word: &str) -> Option<(&str, usize)> {
+        let en = self.en_rank.get_key_value(word);
+        let id = self.id_rank.get_key_value(word);
+        let base = match (en, id) {
+            (Some((k, &r1)), Some((_, &r2))) => Some((k.as_str(), r1.min(r2))),
+            (Some((k, &r)), None) | (None, Some((k, &r))) => Some((k.as_str(), r)),
+            (None, None) => None,
+        };
+        if base.is_some() {
+            return base;
+        }
+        // Also match personally learned words that don't exist in static dictionaries yet!
+        if let Some((k, entry)) = self.learned.words.get_key_value(word) {
+            if entry.count >= 2 {
+                return Some((k.as_str(), 3_500usize.saturating_sub((entry.count as usize) * 150)));
+            }
+        }
+        None
+    }
+}
+
+fn load_learned() -> LearnedData {
+    let Ok(raw) = std::fs::read_to_string(learned_dict_path()) else {
+        return LearnedData::default();
+    };
+    serde_json::from_str(&raw).unwrap_or_default()
+}
+
+pub fn write_learned_json(json: &str) {
+    let path = learned_dict_path();
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let _ = std::fs::write(path, json);
+}
+
+fn generate_edits1(word: &str) -> Vec<String> {
+    let bytes = word.as_bytes();
+    let n = bytes.len();
+    let mut out = Vec::with_capacity(n * 54 + 26);
+
+    for i in 0..n {
+        let mut s = String::with_capacity(n - 1);
+        s.push_str(&word[..i]);
+        s.push_str(&word[i + 1..]);
+        out.push(s);
+    }
+    for i in 0..n.saturating_sub(1) {
+        if bytes[i] != bytes[i + 1] {
+            let mut b = bytes.to_vec();
+            b.swap(i, i + 1);
+            out.push(String::from_utf8(b).unwrap());
+        }
+    }
+    for i in 0..n {
+        let orig = bytes[i];
+        for c in b'a'..=b'z' {
+            if c != orig {
+                let mut b = bytes.to_vec();
+                b[i] = c;
+                out.push(String::from_utf8(b).unwrap());
+            }
+        }
+    }
+    for i in 0..=n {
+        for c in b'a'..=b'z' {
+            let mut s = String::with_capacity(n + 1);
+            s.push_str(&word[..i]);
+            s.push(c as char);
+            s.push_str(&word[i..]);
+            out.push(s);
+        }
+    }
+    out
+}
+
+fn apply_case(original: &str, replacement: &str) -> String {
+    if replacement.bytes().any(|b| b.is_ascii_uppercase()) {
+        return replacement.to_string();
+    }
+    if original.len() > 1 && original.bytes().all(|b| b.is_ascii_uppercase() || b == b'\'') {
+        return replacement.to_ascii_uppercase();
+    }
+    if original.bytes().next().is_some_and(|b| b.is_ascii_uppercase()) {
+        let mut chars = replacement.chars();
+        if let Some(first) = chars.next() {
+            return format!("{}{}", first.to_ascii_uppercase(), chars.as_str());
+        }
+    }
+    replacement.to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn detects_common_english_typos() {
+        let d = Dictionary::load();
+        let s = d.suggest("teh", None).expect("should suggest for teh");
+        assert_eq!(s.candidates[0], "the");
+        assert!(s.confident);
+
+        let s2 = d.suggest("Teh", None).expect("should preserve case");
+        assert_eq!(s2.candidates[0], "The");
+
+        let s3 = d.suggest("recieve", None).expect("should suggest receive");
+        assert_eq!(s3.candidates[0], "receive");
+        assert!(s3.confident);
+    }
+
+    #[test]
+    fn skips_valid_english_indonesian_and_acronyms() {
+        let d = Dictionary::load();
+        assert!(d.suggest("hello", None).is_none());
+        assert!(d.suggest("tidak", None).is_none());
+        assert!(d.suggest("sudah", None).is_none());
+        assert!(d.suggest("banget", None).is_none());
+        assert!(d.suggest("PDF", None).is_none());
+        assert!(d.suggest("KTP", None).is_none());
+        assert!(d.suggest("v2", None).is_none());
+    }
+
+    #[test]
+    fn predicts_three_prefix_candidates_without_autofix() {
+        let d = Dictionary::load();
+        let s0 = d.suggest("ama", None).expect("prefix suggestions for ama");
+        assert!(!s0.confident, "prefix predictions must never auto-fix");
+        assert_eq!(s0.candidates.len(), 3);
+        assert!(s0.candidates.iter().any(|c| c == "amazing" || c == "aman" || c == "amazon"));
+
+        let s = d.suggest("amaz", None).expect("prefix suggestions for amaz");
+        assert!(!s.confident, "prefix predictions must never auto-fix");
+        assert!(!s.is_typo);
+        assert!(s.candidates.iter().any(|c| c == "amazing"));
+        assert!(s.candidates.len() <= 3);
+
+        let s2 = d.suggest("trans", None).expect("prefix suggestions for trans");
+        assert_eq!(s2.candidates.len(), 3);
+    }
+
+    #[test]
+    fn learns_personal_words_and_bigrams() {
+        let mut d = Dictionary::load();
+        d.learned.words.clear();
+        d.learned.bigrams.clear();
+
+        d.learn_word(Some("jakarta"), "Nusantara");
+        d.learn_word(Some("jakarta"), "Nusantara");
+
+        // Now "nusan" after "jakarta" should promote Nusantara to #1!
+        let s = d
+            .suggest("nusan", Some("jakarta"))
+            .expect("should predict learned word");
+        assert_eq!(s.candidates[0], "Nusantara");
+
+        // Complete learned word should no longer be flagged.
+        assert!(d.suggest("Nusantara", None).is_none());
+
+        // Typo of a newly learned word that doesn't exist in static dicts should be fixed!
+        let typo = d.suggest("Nusantaa", None).expect("should fix learned word typo");
+        assert_eq!(typo.candidates[0], "Nusantara");
+
+        // AI-learned valid word & personal typo rule work offline immediately.
+        let mut ai_fixes = HashMap::new();
+        ai_fixes.insert("ngketik".into(), "ngetik".into());
+        assert!(d.apply_ai_learning(&["Taurify".into()], &ai_fixes));
+        assert!(d.is_known_word("Taurify"));
+        assert_eq!(d.suggest("ngketik", None).unwrap().candidates[0], "ngetik");
+    }
+
+    #[test]
+    fn detects_indonesian_and_english_typos() {
+        let d = Dictionary::load();
+        assert_eq!(d.suggest("tiadk", None).unwrap().candidates[0], "tidak");
+        assert_eq!(d.suggest("menegtik", None).unwrap().candidates[0], "mengetik");
+        assert_eq!(d.suggest("helo", None).unwrap().candidates[0], "hello");
+        assert_eq!(d.suggest("englsih", None).unwrap().candidates[0], "english");
+        assert_eq!(d.suggest("beautful", None).unwrap().candidates[0], "beautiful");
+        assert_eq!(d.suggest("suggestoin", None).unwrap().candidates[0], "suggestion");
+    }
+
+    #[test]
+    fn harper_handles_extended_english_vocabulary() {
+        let d = Dictionary::load();
+        // Valid words outside small frequency lists should not be flagged.
+        assert!(d.is_known_word("punctuation"));
+        assert!(d.is_known_word("uninstalling"));
+        assert!(d.suggest("punctuation", None).is_none());
+        // Longer typos caught by Harper's curated dictionary.
+        let s1 = d.suggest("accomodation", None).expect("harper accommodation");
+        assert!(s1.candidates.iter().any(|c| c == "accommodation"));
+        let s2 = d.suggest("independant", None).expect("harper independent");
+        assert!(s2.candidates.iter().any(|c| c == "independent"));
+    }
+
+    #[test]
+    fn harper_catches_article_and_duplicate_words() {
+        let d = Dictionary::load();
+        let s1 = d.check_phrase_grammar("a", "email").expect("a email -> an email");
+        assert_eq!(s1.candidates[0], "an email");
+        assert_eq!(s1.original, "a email");
+        assert!(s1.confident);
+
+        let s2 = d.check_phrase_grammar("A", "hour").expect("A hour -> An hour");
+        assert_eq!(s2.candidates[0], "An hour");
+
+        let s3 = d.check_phrase_grammar("an", "university").expect("an university -> a university");
+        assert_eq!(s3.candidates[0], "a university");
+
+        let s4 = d.check_phrase_grammar("the", "the").expect("the the -> the");
+        assert_eq!(s4.candidates[0], "the");
+
+        // Correct pairs & Indonesian words stay untouched.
+        assert!(d.check_phrase_grammar("an", "email").is_none());
+        assert!(d.check_phrase_grammar("a", "university").is_none());
+    }
+}
