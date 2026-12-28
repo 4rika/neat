@@ -14,6 +14,10 @@ pub struct AppConfig {
     pub gemini_api_key: String,
     pub gemini_model: String,
     pub autostart: bool,
+    pub blocked_apps: Vec<String>,
+    pub ctrl_a_popup: bool,
+    pub ai_hotkey: String,
+    pub enabled_langs: Vec<String>,
 }
 
 impl Default for AppConfig {
@@ -26,6 +30,10 @@ impl Default for AppConfig {
             gemini_api_key: String::new(),
             gemini_model: DEFAULT_GEMINI_MODEL.into(),
             autostart: false,
+            blocked_apps: Vec::new(),
+            ctrl_a_popup: true,
+            ai_hotkey: "alt+q".into(),
+            enabled_langs: vec!["en".into(), "id".into()],
         }
     }
 }

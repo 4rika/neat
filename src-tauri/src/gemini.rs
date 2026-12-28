@@ -70,6 +70,36 @@ fn system_prompt(mode: &str) -> Result<&'static str, String> {
     }
 }
 
+const FALLBACK_MODELS: &[&str] = &[
+    "gemini-3.5-flash-lite",
+    "gemini-3.1-flash-lite",
+    "gemini-2.5-flash",
+    "gemini-3.8-flash",
+];
+
+async fn call_generate(
+    client: &reqwest::Client,
+    key: &str,
+    model: &str,
+    body: &serde_json::Value,
+) -> Result<(reqwest::StatusCode, GeminiResponse), String> {
+    let url = format!(
+        "https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={key}"
+    );
+    let resp = client
+        .post(&url)
+        .json(body)
+        .send()
+        .await
+        .map_err(|e| format!("Network error: {e}"))?;
+    let status = resp.status();
+    let parsed: GeminiResponse = resp
+        .json()
+        .await
+        .map_err(|e| format!("Invalid API response ({status}): {e}"))?;
+    Ok((status, parsed))
+}
+
 pub async fn transform_text(
     api_key: &str,
     model: &str,
@@ -82,7 +112,7 @@ pub async fn transform_text(
         return Err("Missing Gemini API key — add it in Settings.".into());
     }
     let clean_text = text.trim();
-    if clean_text.is_empty() {
+    if clean_text.is_empty() && mode != "custom" {
         return Err("No text selected.".into());
     }
     let clean_model = model.trim().trim_start_matches("models/");
@@ -97,17 +127,20 @@ pub async fn transform_text(
         if prompt.is_empty() {
             return Err("Type an instruction first.".into());
         }
-        (
-            "You are a concise writing and translation assistant. Follow the user's instruction on the provided text. Reply with ONLY the resulting text — no explanations, no preamble, no surrounding quotes, no markdown fences unless requested.",
-            format!("Instruction: {prompt}\n\nText:\n{clean_text}"),
-        )
+        if clean_text.is_empty() {
+            (
+                "You are a helpful, concise writing assistant. Write the text requested by the user directly so it can be inserted at their cursor. Match the language of their request unless they ask for another language. Reply with ONLY the ready-to-paste text — no preamble, no explanations, no surrounding quotes, no markdown fences unless requested.",
+                prompt.to_string(),
+            )
+        } else {
+            (
+                "You are a concise writing and translation assistant. Follow the user's instruction on the provided text. Reply with ONLY the resulting text — no explanations, no preamble, no surrounding quotes, no markdown fences unless requested.",
+                format!("Instruction: {prompt}\n\nText:\n{clean_text}"),
+            )
+        }
     } else {
         (system_prompt(mode)?, clean_text.to_string())
     };
-
-    let url = format!(
-        "https://generativelanguage.googleapis.com/v1beta/models/{clean_model}:generateContent?key={key}"
-    );
 
     let mut gen_cfg = serde_json::json!({
         "temperature": if mode == "fix" { 0.1 } else { 0.35 }
@@ -132,18 +165,16 @@ pub async fn transform_text(
         .build()
         .map_err(|e| format!("HTTP client error: {e}"))?;
 
-    let resp = client
-        .post(&url)
-        .json(&body)
-        .send()
-        .await
-        .map_err(|e| format!("Network error: {e}"))?;
-
-    let status = resp.status();
-    let parsed: GeminiResponse = resp
-        .json()
-        .await
-        .map_err(|e| format!("Invalid API response ({status}): {e}"))?;
+    let (mut status, mut parsed) = call_generate(&client, key, clean_model, &body).await?;
+    // Auto-fallback to another Flash/Flash-Lite model once if quota/capacity hit (429 / 503).
+    if matches!(status.as_u16(), 429 | 503) {
+        if let Some(&alt) = FALLBACK_MODELS.iter().find(|&&m| m != clean_model) {
+            if let Ok((s2, p2)) = call_generate(&client, key, alt, &body).await {
+                status = s2;
+                parsed = p2;
+            }
+        }
+    }
 
     if !status.is_success() {
         let msg = parsed
@@ -288,9 +319,9 @@ pub async fn analyze_words_for_learning(
     );
 
     let prompt = format!(
-        "You analyze typing in English and Indonesian. Given a sentence and unknown words, classify each unknown word into either:\n\
-        1. \"valid\": real words, proper nouns, app/brand names, Indonesian/English words or common slang that should be learned as valid vocabulary (preserve proper capitalization).\n\
-        2. \"fixes\": a JSON object mapping genuine typos to their intended word.\n\
+        "You analyze typing in English and Indonesian. Given a sentence and unknown words, classify each unknown word into:\n\
+        1. \"valid\": real words, proper nouns, app/brand names, Indonesian/English words, affix forms (ke-/di-/ter-/se-), or common slang that should be learned as valid vocabulary (preserve proper capitalization).\n\
+        2. \"fixes\": ONLY unambiguous, completed typos (4+ letters, e.g. \"typijn\"->\"typing\", \"adnthe\"->\"and the\"). STRICTLY DO NOT include partial/unfinished prefixes that the user may have paused mid-word (e.g. skip \"rea\"->\"read\", \"sugges\"->\"suggestions\", \"sementar\"->\"sementara\"). Leave those out completely.\n\
         Reply with ONLY valid JSON: {{\"valid\":[],\"fixes\":{{}}}}. No markdown fences or commentary.\n\n\
         Sentence: {sentence}\n\
         Unknown words: {}",

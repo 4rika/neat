@@ -8,6 +8,30 @@ export interface AppConfig {
   geminiApiKey: string;
   geminiModel: string;
   autostart: boolean;
+  blockedApps: string[];
+  ctrlAPopup: boolean;
+  aiHotkey: string;
+  enabledLangs: string[];
+}
+
+export interface LearnedFix {
+  bad: string;
+  good: string;
+}
+
+export interface LanguagePackInfo {
+  code: string;
+  label: string;
+  builtIn: boolean;
+  downloaded: boolean;
+  enabled: boolean;
+}
+
+export interface UpdateInfo {
+  current: string;
+  latest: string;
+  hasUpdate: boolean;
+  url: string;
 }
 
 export function resolveTheme(theme: ThemeMode): "light" | "dark" {

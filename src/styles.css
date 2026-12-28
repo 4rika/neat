@@ -25,7 +25,6 @@
   );
   --glass-hover: rgba(255, 255, 255, 0.72);
   --glass-rim: rgba(255, 255, 255, 0.78);
-  --glass-outer: rgba(0, 0, 0, 0.08);
   --glass-spec: inset 0 1px 0 rgba(255, 255, 255, 0.95), inset 0 -1px 0 rgba(0, 0, 0, 0.04);
   --divider: rgba(0, 0, 0, 0.07);
   --input-bg: rgba(255, 255, 255, 0.48);
@@ -74,7 +73,6 @@
   );
   --glass-hover: rgba(255, 255, 255, 0.13);
   --glass-rim: rgba(255, 255, 255, 0.16);
-  --glass-outer: rgba(0, 0, 0, 0.45);
   --glass-spec: inset 0 1px 0 rgba(255, 255, 255, 0.24), inset 0 -1px 0 rgba(255, 255, 255, 0.04);
   --divider: rgba(255, 255, 255, 0.09);
   --input-bg: rgba(0, 0, 0, 0.34);
@@ -189,6 +187,15 @@ input:focus-visible {
   font-size: 17px;
   font-weight: 600;
   letter-spacing: -0.025em;
+}
+
+.brand-ver {
+  font-size: 11px;
+  font-weight: 500;
+  color: var(--text-muted);
+  opacity: 0.8;
+  margin-top: 2px;
+  font-variant-numeric: tabular-nums;
 }
 
 /* Liquid Glass segmented pill control */
@@ -519,4 +526,162 @@ input:focus-visible {
   .input {
     transition-duration: 0.05s;
   }
+}
+
+/* ---------- Manage sub-view ---------- */
+
+.manage-title {
+  font-size: 14px;
+  font-weight: 600;
+  letter-spacing: -0.015em;
+}
+
+.manage-scroll {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding-right: 2px;
+}
+
+.section-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.field-title {
+  font-size: 11.5px;
+  font-weight: 500;
+  color: var(--text-muted);
+}
+
+.select {
+  padding: 5px 10px;
+  border-radius: 9px;
+  border: 1px solid var(--glass-rim);
+  background: var(--input-bg);
+  color: var(--text);
+  font-size: 12px;
+  outline: none;
+  cursor: pointer;
+}
+
+.select option {
+  background: var(--solid-fallback);
+  color: var(--text);
+}
+
+.status-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 8px 12px;
+  border-radius: 12px;
+  border: 1px solid var(--glass-rim);
+  background: var(--glass);
+  font-size: 12px;
+}
+
+.lang-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 6px;
+}
+
+.lang-chip {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 4px;
+  padding: 6px 8px;
+  border-radius: 10px;
+  border: 1px solid var(--glass-rim);
+  background: var(--input-bg);
+  color: var(--text-muted);
+  font-size: 11.5px;
+  cursor: pointer;
+  transition: background-color 140ms ease, color 140ms ease, border-color 140ms ease;
+}
+
+.lang-chip.on {
+  background: var(--glass-strong);
+  color: var(--text);
+  font-weight: 600;
+}
+
+.lang-chip:disabled {
+  opacity: 0.7;
+  cursor: default;
+}
+
+.lang-meta {
+  font-size: 10px;
+  opacity: 0.75;
+}
+
+.chip-wrap {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.fix-list {
+  display: flex;
+  flex-direction: column;
+  max-height: 150px;
+  overflow-y: auto;
+  border-top: 1px solid var(--divider);
+  padding-top: 4px;
+}
+
+.fix-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 5px 2px;
+  font-size: 12px;
+  border-bottom: 1px solid var(--divider);
+}
+
+.fix-item:last-child {
+  border-bottom: none;
+}
+
+.fix-text {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.fix-bad {
+  color: var(--text-muted);
+}
+
+.fix-del {
+  border: none;
+  background: transparent;
+  color: var(--text-muted);
+  font-size: 15px;
+  line-height: 1;
+  padding: 2px 6px;
+  border-radius: 6px;
+  cursor: pointer;
+}
+
+.fix-del:hover {
+  background: var(--glass-hover);
+  color: var(--text);
+}
+
+.empty-line {
+  font-size: 11.5px;
+  color: var(--text-muted);
+  padding: 10px 0;
+  text-align: center;
 }

@@ -258,6 +258,7 @@ mod gdiplus {
         if !path.is_null() { GdipDeletePath(path); }
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub unsafe fn stroke_round(
         g: *mut c_void,
         x: f32,
@@ -289,6 +290,7 @@ mod gdiplus {
 
     /// Uniform translucent Apple Liquid Glass (zero body gradient wash).
     /// Relies on uniform smoked/frosted opacity + crisp double optical lensing ring.
+    #[allow(clippy::too_many_arguments)]
     pub unsafe fn paint_surface(
         g: *mut c_void,
         ox: f32,
@@ -431,7 +433,6 @@ struct OverlayInner {
     scale: f32,
     on_action: Arc<dyn Fn(OverlayAction) + Send + Sync>,
     edit_bg_brush: isize,
-    orig_edit_proc: isize,
 }
 
 #[cfg(windows)]
@@ -559,7 +560,6 @@ where
         scale: 1.0,
         on_action: Arc::new(on_action),
         edit_bg_brush: 0,
-        orig_edit_proc: 0,
     }));
     let _ = STATE.set(inner);
     std::thread::spawn(run_overlay_thread);
@@ -650,6 +650,7 @@ pub fn set_suggest_index(idx: usize) {
 
 #[cfg(windows)]
 pub fn show_select(text: String, hwnd_target: isize, anchor_x: i32, anchor_y: i32, caret_h: i32) {
+    let compose_mode = text.trim().is_empty();
     if let Some(st) = STATE.get() {
         let hwnd = {
             let Ok(mut g) = st.lock() else { return };
@@ -659,8 +660,8 @@ pub fn show_select(text: String, hwnd_target: isize, anchor_x: i32, anchor_y: i3
                 anchor_x,
                 anchor_y,
                 caret_h,
-                active_mode: None,
-                ask_open: false,
+                active_mode: if compose_mode { Some("custom".into()) } else { None },
+                ask_open: compose_mode,
                 loading: false,
                 result: String::new(),
                 note: String::new(),
@@ -671,7 +672,8 @@ pub fn show_select(text: String, hwnd_target: isize, anchor_x: i32, anchor_y: i3
             g.hwnd
         };
         if hwnd != 0 {
-            unsafe { PostMessageW(hwnd as HWND, WM_SYNC_STATE, 0, 0); }
+            let wparam = if compose_mode { 1usize } else { 0usize };
+            unsafe { PostMessageW(hwnd as HWND, WM_SYNC_STATE, wparam, 0); }
         }
     }
 }
@@ -838,15 +840,12 @@ fn run_overlay_thread() {
             hinst,
             std::ptr::null(),
         );
-        let orig_proc = if !edit_hwnd.is_null() {
+        if !edit_hwnd.is_null() {
             let p = GetWindowLongPtrW(edit_hwnd, GWLP_WNDPROC);
             ORIG_EDIT_PROC.store(p, std::sync::atomic::Ordering::Relaxed);
             SetWindowLongPtrW(edit_hwnd, GWLP_USERDATA, hwnd as isize);
             SetWindowLongPtrW(edit_hwnd, GWLP_WNDPROC, ask_edit_subclass_proc as *const () as isize);
-            p
-        } else {
-            0
-        };
+        }
 
         let dpi = {
             use windows::Win32::Foundation::HWND as WinHWND;
@@ -862,7 +861,6 @@ fn run_overlay_thread() {
                 g.card_hwnd = card_hwnd as isize;
                 g.ask_host_hwnd = ask_host_hwnd as isize;
                 g.edit_hwnd = edit_hwnd as isize;
-                g.orig_edit_proc = orig_proc;
                 g.scale = scale;
                 let glass = resolve_glass(&g.theme);
                 g.edit_bg_brush = CreateSolidBrush(glass.edit_bg) as isize;
@@ -906,7 +904,9 @@ unsafe extern "system" fn ask_edit_subclass_proc(
     }
     let orig = ORIG_EDIT_PROC.load(std::sync::atomic::Ordering::Relaxed);
     if orig != 0 {
-        CallWindowProcW(Some(std::mem::transmute(orig)), hwnd, msg, wparam, lparam)
+        let f: unsafe extern "system" fn(HWND, u32, WPARAM, LPARAM) -> LRESULT =
+            std::mem::transmute(orig);
+        CallWindowProcW(Some(f), hwnd, msg, wparam, lparam)
     } else {
         DefWindowProcW(hwnd, msg, wparam, lparam)
     }
@@ -1016,6 +1016,7 @@ unsafe fn make_fmt(align: i32, line_align: i32, flags: i32, ellipsis: bool) -> *
 }
 
 #[cfg(windows)]
+#[allow(clippy::too_many_arguments)]
 fn render_pill_layered(
     pill_hwnd: HWND,
     original: &str,
@@ -1166,6 +1167,7 @@ fn render_card_layered(
     card_hwnd: HWND,
     ask_host_hwnd: HWND,
     edit_hwnd: HWND,
+    has_selection: bool,
     anchor_x: i32,
     anchor_y: i32,
     caret_h: i32,
@@ -1269,8 +1271,10 @@ fn render_card_layered(
             let ah = px(31.0);
             let (id, label) = if applied {
                 (HitId::Undo, "Undo")
-            } else {
+            } else if has_selection {
                 (HitId::Apply, "Apply")
+            } else {
+                (HitId::Apply, "Insert")
             };
             footer_btn = Some((card_w - pad - aw, y, aw, id, label));
             y += ah;
@@ -1322,31 +1326,36 @@ fn render_card_layered(
         };
 
         let mut hits = Vec::with_capacity(8);
-        let mut bx = pad;
-        for (id, label) in [
-            ("fix", "Fix"),
-            ("natural", "Natural"),
-            ("shorten", "Shorten"),
-            ("custom", "Ask AI"),
-        ] {
-            let hi = hits.len();
-            let is_hov = hover_idx == Some(hi);
-            let is_active = active_mode == Some(id) || (id == "custom" && ask_open);
-            let rx = ox + bx;
-            let ry = oy + pad;
-            if is_active {
-                gdiplus::fill_round(g, rx, ry, btn_w, bar_h, px(9.0), active_fill);
-            } else if is_hov {
-                gdiplus::fill_round(g, rx, ry, btn_w, bar_h, px(9.0), hover_fill);
+        if has_selection {
+            let mut bx = pad;
+            for (id, label) in [
+                ("fix", "Fix"),
+                ("natural", "Natural"),
+                ("shorten", "Shorten"),
+                ("custom", "Ask AI"),
+            ] {
+                let hi = hits.len();
+                let is_hov = hover_idx == Some(hi);
+                let is_active = active_mode == Some(id) || (id == "custom" && ask_open);
+                let rx = ox + bx;
+                let ry = oy + pad;
+                if is_active {
+                    gdiplus::fill_round(g, rx, ry, btn_w, bar_h, px(9.0), active_fill);
+                } else if is_hov {
+                    gdiplus::fill_round(g, rx, ry, btn_w, bar_h, px(9.0), hover_fill);
+                }
+                let r = gdiplus::RectF { x: rx, y: ry - px(0.5), width: btn_w, height: bar_h };
+                let df = if is_active { f_btn_sel } else { f_btn };
+                gdiplus::draw_str(g, label, df, fmt_center, r, if is_active || is_hov { text_hi } else { text_mid });
+                hits.push(HitRect {
+                    rc: RECT { left: rx.floor() as i32, top: ry.floor() as i32, right: (rx + btn_w).ceil() as i32, bottom: (ry + bar_h).ceil() as i32 },
+                    id: HitId::Action(id.into()),
+                });
+                bx += btn_w + btn_gap;
             }
-            let r = gdiplus::RectF { x: rx, y: ry - px(0.5), width: btn_w, height: bar_h };
-            let df = if is_active { f_btn_sel } else { f_btn };
-            gdiplus::draw_str(g, label, df, fmt_center, r, if is_active || is_hov { text_hi } else { text_mid });
-            hits.push(HitRect {
-                rc: RECT { left: rx.floor() as i32, top: ry.floor() as i32, right: (rx + btn_w).ceil() as i32, bottom: (ry + bar_h).ceil() as i32 },
-                id: HitId::Action(id.into()),
-            });
-            bx += btn_w + btn_gap;
+        } else {
+            let r = gdiplus::RectF { x: ox + pad + px(4.0), y: oy + pad - px(0.5), width: inner_w - close_w - px(8.0), height: bar_h };
+            gdiplus::draw_str(g, "Ask AI", f_btn_sel, fmt_left, r, text_hi);
         }
 
         // Close button (×)
@@ -1513,9 +1522,10 @@ fn redraw_pill_from_state() {
 fn redraw_card_from_state(focus_edit: bool) {
     let Some(st) = STATE.get() else { return };
     let snap = st.lock().ok().and_then(|g| {
-        if let OverlayMode::Select { anchor_x, anchor_y, caret_h, ref active_mode, ask_open, loading, ref result, ref note, ref error, applied, .. } = g.mode {
+        if let OverlayMode::Select { ref text, anchor_x, anchor_y, caret_h, ref active_mode, ask_open, loading, ref result, ref note, ref error, applied, .. } = g.mode {
             Some((
                 g.card_hwnd as HWND, g.ask_host_hwnd as HWND, g.edit_hwnd as HWND,
+                !text.trim().is_empty(),
                 anchor_x, anchor_y, caret_h, active_mode.clone(), ask_open, loading,
                 result.clone(), note.clone(), error.clone(), applied,
                 g.theme.clone(), g.scale, g.hover_idx,
@@ -1524,9 +1534,9 @@ fn redraw_card_from_state(focus_edit: bool) {
             None
         }
     });
-    if let Some((card_hwnd, ask_host_hwnd, edit_hwnd, ax, ay, ch, active_mode, ask_open, loading, result, note, error, applied, theme, scale, hover)) = snap {
+    if let Some((card_hwnd, ask_host_hwnd, edit_hwnd, has_selection, ax, ay, ch, active_mode, ask_open, loading, result, note, error, applied, theme, scale, hover)) = snap {
         let hits = render_card_layered(
-            card_hwnd, ask_host_hwnd, edit_hwnd, ax, ay, ch,
+            card_hwnd, ask_host_hwnd, edit_hwnd, has_selection, ax, ay, ch,
             active_mode.as_deref(), ask_open, loading, &result, &note, &error, applied,
             resolve_glass(&theme), scale, hover, focus_edit,
         );
@@ -1573,6 +1583,9 @@ fn sync_and_layout(focus_edit: bool) {
         OverlayMode::Select { .. } => {
             unsafe {
                 if !pill_hwnd.is_null() { ShowWindow(pill_hwnd, SW_HIDE); }
+                if focus_edit && !edit_hwnd.is_null() {
+                    SetWindowTextW(edit_hwnd, wide("").as_ptr());
+                }
             }
             redraw_card_from_state(focus_edit);
         }
@@ -1805,7 +1818,7 @@ unsafe extern "system" fn ask_host_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM
 unsafe extern "system" fn host_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     match msg {
         WM_SYNC_STATE => {
-            sync_and_layout(false);
+            sync_and_layout(wparam != 0);
             0
         }
         WM_FOCUS_EDIT => {

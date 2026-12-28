@@ -25,7 +25,7 @@ pub enum HookEvent {
     Suggest { payload: SuggestPayload, seq: u64 },
     SelectIndex(usize),
     HideSuggest,
-    SelectAll { hwnd: isize, x: i32, y: i32, caret_h: i32, release_alt: bool },
+    SelectAll { hwnd: isize, x: i32, y: i32, caret_h: i32, release_alt: bool, allow_compose: bool },
     DismissAll,
     AcceptCurrent { original: String, replacement: String },
     AutoFix { original: String, replacement: String, delim: char },
@@ -52,6 +52,7 @@ pub struct SharedHookState {
     pub recent_words: Vec<String>,
     pub unknown_words: Vec<String>,
     pub last_ai_learn: Instant,
+    pub blocked_apps_lower: Vec<String>,
 }
 
 static HOOK_STATE: OnceLock<Arc<Mutex<SharedHookState>>> = OnceLock::new();
@@ -61,6 +62,15 @@ static OVERLAY_HWND: AtomicIsize = AtomicIsize::new(0);
 static PILL_HWND: AtomicIsize = AtomicIsize::new(0);
 static CARD_HWND: AtomicIsize = AtomicIsize::new(0);
 static ASK_HWND: AtomicIsize = AtomicIsize::new(0);
+static LAST_ACTIVE_EXE: OnceLock<Mutex<String>> = OnceLock::new();
+
+pub fn last_active_exe() -> String {
+    LAST_ACTIVE_EXE
+        .get()
+        .and_then(|m| m.lock().ok())
+        .map(|s| s.clone())
+        .unwrap_or_default()
+}
 
 pub fn set_overlay_hwnd(hwnd: isize) {
     OVERLAY_HWND.store(hwnd, Ordering::Relaxed);
@@ -96,9 +106,17 @@ pub fn start_hook<F>(config: AppConfig, on_event: F) -> Arc<Mutex<SharedHookStat
 where
     F: Fn(HookEvent, Option<String>) + Send + 'static,
 {
+    let mut dict = Dictionary::load();
+    dict.load_extra_langs(&config.enabled_langs);
+    let blocked_apps_lower = config
+        .blocked_apps
+        .iter()
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty())
+        .collect();
     let state = Arc::new(Mutex::new(SharedHookState {
         config,
-        dict: Dictionary::load(),
+        dict,
         current_word: String::new(),
         prev_word: None,
         line_words: Vec::with_capacity(24),
@@ -113,6 +131,7 @@ where
         recent_words: Vec::with_capacity(16),
         unknown_words: Vec::with_capacity(8),
         last_ai_learn: Instant::now() - Duration::from_secs(60),
+        blocked_apps_lower,
     }));
 
     let _ = HOOK_STATE.set(state.clone());
@@ -202,7 +221,7 @@ where
                     replace_typed_word(remove_len, original, Some(delim));
                     on_event(next_ev, None);
                 }
-                HookEvent::SelectAll { hwnd, release_alt, .. } => {
+                HookEvent::SelectAll { hwnd, release_alt, allow_compose, .. } => {
                     pending = None;
                     cached_caret = None;
                     if release_alt {
@@ -212,24 +231,29 @@ where
                         thread::sleep(Duration::from_millis(55));
                     }
                     let (x, y, caret_h) = win_overlay::get_caret_or_cursor_rect();
-                    if let Some(text) = capture_selected_text() {
-                        if text.trim().len() >= 2 {
-                            if let Some(st) = HOOK_STATE.get() {
-                                if let Ok(mut g) = st.lock() {
-                                    g.select_open = true;
-                                }
+                    let captured = capture_selected_text().filter(|t| t.trim().len() >= 2);
+                    let payload_text = match captured {
+                        Some(t) => Some(t),
+                        None if allow_compose => Some(String::new()),
+                        None => None,
+                    };
+                    if let Some(text) = payload_text {
+                        if let Some(st) = HOOK_STATE.get() {
+                            if let Ok(mut g) = st.lock() {
+                                g.select_open = true;
                             }
-                            on_event(
-                                HookEvent::SelectAll {
-                                    hwnd,
-                                    x,
-                                    y,
-                                    caret_h,
-                                    release_alt,
-                                },
-                                Some(text),
-                            );
                         }
+                        on_event(
+                            HookEvent::SelectAll {
+                                hwnd,
+                                x,
+                                y,
+                                caret_h,
+                                release_alt,
+                                allow_compose,
+                            },
+                            Some(text),
+                        );
                     }
                 }
                 HookEvent::FlushLearned(json) => {
@@ -432,10 +456,24 @@ unsafe extern "system" fn ll_keyboard_proc(code: i32, wparam: usize, lparam: isi
         || (GetAsyncKeyState(VK_RWIN as i32) as u16 & 0x8000) != 0;
     let caps = (GetAsyncKeyState(VK_CAPITAL as i32) as u16 & 0x0001) != 0;
 
-    // Ignore blocked apps (Explorer, terminals, password managers, our own Settings window).
+    // Ignore blocked apps (Explorer, terminals, password managers, user-paused apps, our own windows).
     let fg = GetForegroundWindow();
     let fg_id = fg as isize;
-    if is_blocked_foreground(fg, state_arc.lock().ok().map(|g| g.own_pid).unwrap_or(0)) {
+    let (own_pid, user_blocked) = state_arc
+        .lock()
+        .ok()
+        .map(|g| (g.own_pid, g.blocked_apps_lower.clone()))
+        .unwrap_or((0, Vec::new()));
+    let (is_blocked, fg_exe) = inspect_foreground_app(fg, own_pid, &user_blocked);
+    if !fg_exe.is_empty() && !BLOCKED_APPS.contains(&fg_exe.as_str()) {
+        let slot = LAST_ACTIVE_EXE.get_or_init(|| Mutex::new(String::new()));
+        if let Ok(mut s) = slot.try_lock() {
+            if *s != fg_exe {
+                *s = fg_exe;
+            }
+        }
+    }
+    if is_blocked {
         if let Ok(mut g) = state_arc.lock() {
             let own_fg = fg_id == OVERLAY_HWND.load(Ordering::Relaxed)
                 || fg_id == CARD_HWND.load(Ordering::Relaxed)
@@ -488,8 +526,13 @@ unsafe extern "system" fn ll_keyboard_proc(code: i32, wparam: usize, lparam: isi
         return CallNextHookEx(std::ptr::null_mut(), code, wparam, lparam);
     }
 
-    // Ctrl+A triggers selection popup on all text (never auto-replaces!).
-    if vk == VK_A && ctrl && !shift && !alt && !win {
+    // Ctrl+A triggers selection popup on all text (if enabled in Settings; never auto-replaces!).
+    let (ctrl_a_on, ai_hk) = state_arc
+        .lock()
+        .ok()
+        .map(|g| (g.config.ctrl_a_popup, g.config.ai_hotkey.clone()))
+        .unwrap_or((true, "alt+q".into()));
+    if ctrl_a_on && vk == VK_A && ctrl && !shift && !alt && !win {
         if let Ok(mut g) = state_arc.lock() {
             g.current_word.clear();
             g.active_suggestion = None;
@@ -501,12 +544,21 @@ unsafe extern "system" fn ll_keyboard_proc(code: i32, wparam: usize, lparam: isi
             y: 0,
             caret_h: 20,
             release_alt: false,
+            allow_compose: false,
         });
         return CallNextHookEx(std::ptr::null_mut(), code, wparam, lparam);
     }
 
-    // Alt+Q triggers the exact same AI popup for ANY mouse-highlighted selection!
-    if vk == VK_Q && alt && !ctrl && !shift && !win {
+    // Configurable AI selection hotkey (default Alt+Q) for selection rewrite OR cursor-ready Ask AI compose.
+    let ai_hk_hit = match ai_hk.as_str() {
+        "alt+q" => vk == VK_Q && alt && !ctrl && !shift && !win,
+        "alt+a" => vk == VK_A && alt && !ctrl && !shift && !win,
+        "ctrl+shift+a" => vk == VK_A && ctrl && shift && !alt && !win,
+        "ctrl+space" => vk == VK_SPACE && ctrl && !shift && !alt && !win,
+        "none" => false,
+        _ => vk == VK_Q && alt && !ctrl && !shift && !win,
+    };
+    if ai_hk_hit {
         if let Ok(mut g) = state_arc.lock() {
             g.current_word.clear();
             g.active_suggestion = None;
@@ -517,13 +569,14 @@ unsafe extern "system" fn ll_keyboard_proc(code: i32, wparam: usize, lparam: isi
             x: 0,
             y: 0,
             caret_h: 20,
-            release_alt: true,
+            release_alt: alt,
+            allow_compose: true,
         });
-        return 1; // swallow Alt+Q
+        return 1; // swallow AI hotkey
     }
 
     // Alt+1 / Alt+2 / Alt+3 directly picks candidate #1/#2/#3 while suggestions are visible.
-    if alt && !ctrl && !shift && !win && matches!(vk, 0x31 | 0x32 | 0x33) {
+    if alt && !ctrl && !shift && !win && matches!(vk, 0x31..=0x33) {
         let idx = (vk - 0x31) as usize;
         if let Ok(mut g) = state_arc.lock() {
             if g.active_suggestion
@@ -665,6 +718,18 @@ unsafe extern "system" fn ll_keyboard_proc(code: i32, wparam: usize, lparam: isi
         return CallNextHookEx(std::ptr::null_mut(), code, wparam, lparam);
     }
 
+    // Check leading ';' snippet trigger (e.g. ";ty", ";sig") before treating ';' as punctuation.
+    if vk == VK_OEM_1 && !shift {
+        if let Ok(mut g) = state_arc.lock() {
+            if g.current_word.is_empty() {
+                g.current_word.push(';');
+                g.last_autofix = None;
+                g.just_spaced = false;
+                return CallNextHookEx(std::ptr::null_mut(), code, wparam, lparam);
+            }
+        }
+    }
+
     // Check delimiters (Space, Enter, basic punctuation).
     let delim = match vk {
         VK_SPACE => Some(' '),
@@ -733,13 +798,27 @@ unsafe extern "system" fn ll_keyboard_proc(code: i32, wparam: usize, lparam: isi
                     }
                 }
             }
-            if auto_fix {
+            let is_snippet_trigger = word.starts_with(';') && word.len() >= 2;
+            if auto_fix || is_snippet_trigger {
                 if let Some(ref sug) = sug_opt {
-                    if sug.confident && phrase_matches(sug) {
+                    if sug.confident && phrase_matches(sug) && (!is_snippet_trigger || d == ' ') {
                         if let Some(first) = sug.candidates.first().cloned() {
                             let prev = g.prev_word.clone();
                             let should_flush = g.dict.learn_word(prev.as_deref(), &first);
                             g.prev_word = if d == ' ' { Some(first.clone()) } else { None };
+                            if d == ' ' {
+                                if sug.original.contains(' ') {
+                                    g.line_words.pop();
+                                }
+                                if g.line_words.len() >= 24 {
+                                    g.line_words.remove(0);
+                                }
+                                g.line_words.push(first.clone());
+                                g.just_spaced = true;
+                            } else {
+                                g.line_words.clear();
+                                g.just_spaced = false;
+                            }
                             if should_flush {
                                 if let Some(json) = g.dict.snapshot_learned_json() {
                                     let _ = tx.send(HookEvent::FlushLearned(json));
@@ -757,10 +836,12 @@ unsafe extern "system" fn ll_keyboard_proc(code: i32, wparam: usize, lparam: isi
                 }
             }
             // Read & learn per completed word + feed AI sentence learner when unknown words appear.
+            // Skip passive learning when the word was already flagged as a confident typo (e.g. "aoa").
+            let was_confident_typo = sug_opt.as_ref().is_some_and(|s| s.is_typo && s.confident);
             if !word.is_empty() {
                 let prev = g.prev_word.clone();
                 let is_known = g.dict.is_known_word(&word);
-                if g.dict.learn_word(prev.as_deref(), &word) {
+                if !was_confident_typo && g.dict.learn_word(prev.as_deref(), &word) {
                     if let Some(json) = g.dict.snapshot_learned_json() {
                         let _ = tx.send(HookEvent::FlushLearned(json));
                     }
@@ -870,7 +951,7 @@ fn update_suggestion_locked(g: &mut SharedHookState, tx: &Sender<HookEvent>) {
         return;
     }
 
-    if g.current_word.len() < 3 {
+    if g.current_word.is_empty() {
         if g.active_suggestion.take().is_some() {
             let _ = tx.send(HookEvent::HideSuggest);
         }
@@ -879,7 +960,15 @@ fn update_suggestion_locked(g: &mut SharedHookState, tx: &Sender<HookEvent>) {
 
     let prev = g.prev_word.as_deref();
     let grammar_hit = prev.and_then(|p| g.dict.check_phrase_grammar(p, &g.current_word));
-    match grammar_hit.or_else(|| g.dict.suggest(&g.current_word, prev)) {
+    let min_len = if g.current_word.starts_with(';') { 2 } else { 3 };
+    let next_sug = grammar_hit.or_else(|| {
+        if g.current_word.len() < min_len {
+            None
+        } else {
+            g.dict.suggest(&g.current_word, prev)
+        }
+    });
+    match next_sug {
         Some(sug) => {
             g.active_suggestion = Some(sug.clone());
             g.selected_idx = 0;
@@ -907,7 +996,11 @@ fn update_suggestion_locked(g: &mut SharedHookState, tx: &Sender<HookEvent>) {
 }
 
 #[cfg(windows)]
-fn is_blocked_foreground(hwnd: windows_sys::Win32::Foundation::HWND, own_pid: u32) -> bool {
+fn inspect_foreground_app(
+    hwnd: windows_sys::Win32::Foundation::HWND,
+    own_pid: u32,
+    user_blocked: &[String],
+) -> (bool, String) {
     use windows_sys::Win32::Foundation::CloseHandle;
     use windows_sys::Win32::System::Threading::{
         OpenProcess, QueryFullProcessImageNameW, PROCESS_QUERY_LIMITED_INFORMATION,
@@ -915,24 +1008,24 @@ fn is_blocked_foreground(hwnd: windows_sys::Win32::Foundation::HWND, own_pid: u3
     use windows_sys::Win32::UI::WindowsAndMessaging::GetWindowThreadProcessId;
 
     if hwnd.is_null() {
-        return true;
+        return (true, String::new());
     }
     unsafe {
         let mut pid: u32 = 0;
         GetWindowThreadProcessId(hwnd, &mut pid);
         if pid == 0 || pid == own_pid {
-            return true;
+            return (true, String::new());
         }
         let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
         if handle.is_null() {
-            return false;
+            return (false, String::new());
         }
         let mut buf = [0u16; 260];
         let mut len = buf.len() as u32;
         let ok = QueryFullProcessImageNameW(handle, 0, buf.as_mut_ptr(), &mut len);
         CloseHandle(handle);
         if ok == 0 || len == 0 {
-            return false;
+            return (false, String::new());
         }
         let full = String::from_utf16_lossy(&buf[..len as usize]);
         let exe = full
@@ -940,7 +1033,9 @@ fn is_blocked_foreground(hwnd: windows_sys::Win32::Foundation::HWND, own_pid: u3
             .next()
             .unwrap_or("")
             .to_ascii_lowercase();
-        BLOCKED_APPS.contains(&exe.as_str())
+        let blocked =
+            BLOCKED_APPS.contains(&exe.as_str()) || user_blocked.iter().any(|b| b == &exe);
+        (blocked, exe)
     }
 }
 
@@ -1199,8 +1294,8 @@ fn capture_selected_text() -> Option<String> {
     send_ctrl_key(VK_C);
 
     let mut changed = false;
-    for _ in 0..14 {
-        thread::sleep(Duration::from_millis(16));
+    for _ in 0..8 {
+        thread::sleep(Duration::from_millis(15));
         if unsafe { GetClipboardSequenceNumber() } != seq_before {
             changed = true;
             break;

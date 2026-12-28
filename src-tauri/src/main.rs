@@ -69,6 +69,42 @@ fn sync_tray_checks(app: &AppHandle, cfg: &AppConfig) {
     };
 }
 
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct LearnedFixDto {
+    bad: String,
+    good: String,
+}
+
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct LanguagePackDto {
+    code: String,
+    label: String,
+    built_in: bool,
+    downloaded: bool,
+    enabled: bool,
+}
+
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct UpdateInfoDto {
+    current: String,
+    latest: String,
+    has_update: bool,
+    url: String,
+}
+
+fn sync_blocked_lower(g: &mut SharedHookState) {
+    g.blocked_apps_lower = g
+        .config
+        .blocked_apps
+        .iter()
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty())
+        .collect();
+}
+
 #[tauri::command]
 fn get_config(state: tauri::State<AppState>) -> AppConfig {
     state
@@ -91,6 +127,23 @@ fn save_app_config(
     if !matches!(clean.theme.as_str(), "auto" | "light" | "dark") {
         clean.theme = "auto".into();
     }
+    if !matches!(clean.ai_hotkey.as_str(), "alt+q" | "alt+a" | "ctrl+shift+a" | "ctrl+space" | "none") {
+        clean.ai_hotkey = "alt+q".into();
+    }
+    clean.blocked_apps = clean
+        .blocked_apps
+        .into_iter()
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty())
+        .collect();
+    clean.blocked_apps.sort();
+    clean.blocked_apps.dedup();
+    if !clean.enabled_langs.iter().any(|l| l == "en") {
+        clean.enabled_langs.insert(0, "en".into());
+    }
+    if !clean.enabled_langs.iter().any(|l| l == "id") {
+        clean.enabled_langs.insert(1, "id".into());
+    }
     clean.gemini_api_key = clean.gemini_api_key.trim().to_string();
     clean.gemini_model = clean.gemini_model.trim().to_string();
 
@@ -99,6 +152,7 @@ fn save_app_config(
 
     if let Ok(mut g) = state.hook.lock() {
         g.config = clean.clone();
+        sync_blocked_lower(&mut g);
     }
     native_overlay::set_theme(&clean.theme);
     sync_tray_checks(&app, &clean);
@@ -116,6 +170,8 @@ fn reset_app_config(
     let _ = sync_autostart(defaults.autostart);
     if let Ok(mut g) = state.hook.lock() {
         g.config = defaults.clone();
+        sync_blocked_lower(&mut g);
+        g.dict.load_extra_langs(&defaults.enabled_langs);
     }
     native_overlay::set_theme(&defaults.theme);
     sync_tray_checks(&app, &defaults);
@@ -174,6 +230,211 @@ fn clear_learned_dict(state: tauri::State<AppState>) -> Result<(), String> {
         .lock()
         .map_err(|_| "State unavailable.".to_string())?;
     g.dict.clear_learned();
+    Ok(())
+}
+
+#[tauri::command]
+fn get_learned_fixes(state: tauri::State<AppState>) -> Vec<LearnedFixDto> {
+    state
+        .hook
+        .lock()
+        .map(|g| {
+            g.dict
+                .list_learned_fixes()
+                .into_iter()
+                .map(|(bad, good)| LearnedFixDto { bad, good })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+#[tauri::command]
+fn remove_learned_fix(state: tauri::State<AppState>, bad: String) -> Result<bool, String> {
+    let mut g = state
+        .hook
+        .lock()
+        .map_err(|_| "State unavailable.".to_string())?;
+    Ok(g.dict.remove_learned_fix(&bad))
+}
+
+#[tauri::command]
+fn export_dictionary_backup(state: tauri::State<AppState>) -> Result<String, String> {
+    let g = state
+        .hook
+        .lock()
+        .map_err(|_| "State unavailable.".to_string())?;
+    g.dict.export_backup_json()
+}
+
+#[tauri::command]
+fn import_dictionary_backup(
+    state: tauri::State<AppState>,
+    json: String,
+) -> Result<(usize, usize), String> {
+    let mut g = state
+        .hook
+        .lock()
+        .map_err(|_| "State unavailable.".to_string())?;
+    g.dict.import_backup_json(&json)
+}
+
+#[tauri::command]
+fn get_language_packs(state: tauri::State<AppState>) -> Vec<LanguagePackDto> {
+    let enabled = state
+        .hook
+        .lock()
+        .map(|g| g.config.enabled_langs.clone())
+        .unwrap_or_else(|_| vec!["en".into(), "id".into()]);
+    let mut out = vec![
+        LanguagePackDto { code: "en".into(), label: "English".into(), built_in: true, downloaded: true, enabled: true },
+        LanguagePackDto { code: "id".into(), label: "Indonesia".into(), built_in: true, downloaded: true, enabled: true },
+    ];
+    let dir = dict::dicts_dir();
+    for &(code, label) in dict::OPTIONAL_LANGS {
+        let downloaded = dir.join(format!("{code}.txt")).exists();
+        let is_on = enabled.iter().any(|l| l.eq_ignore_ascii_case(code));
+        out.push(LanguagePackDto {
+            code: code.into(),
+            label: label.into(),
+            built_in: false,
+            downloaded,
+            enabled: is_on,
+        });
+    }
+    out
+}
+
+#[tauri::command]
+async fn toggle_language_pack(
+    app: AppHandle,
+    state: tauri::State<'_, AppState>,
+    code: String,
+    enabled: bool,
+) -> Result<AppConfig, String> {
+    let c = code.trim().to_ascii_lowercase();
+    if !dict::OPTIONAL_LANGS.iter().any(|(lc, _)| *lc == c) {
+        return Err(format!("Unsupported language pack: {c}"));
+    }
+    if enabled {
+        let dir = dict::dicts_dir();
+        let path = dir.join(format!("{c}.txt"));
+        if !path.exists() {
+            std::fs::create_dir_all(&dir).map_err(|e| format!("Failed creating dicts dir: {e}"))?;
+            let url = format!(
+                "https://raw.githubusercontent.com/hermitdave/FrequencyWords/master/content/2018/{c}/{c}_50k.txt"
+            );
+            let client = reqwest::Client::builder()
+                .timeout(std::time::Duration::from_secs(20))
+                .build()
+                .map_err(|e| format!("HTTP error: {e}"))?;
+            let resp = client
+                .get(&url)
+                .send()
+                .await
+                .map_err(|e| format!("Download failed: {e}"))?;
+            if !resp.status().is_success() {
+                return Err(format!("Wordlist unavailable ({})", resp.status()));
+            }
+            let body = resp.text().await.map_err(|e| format!("Read failed: {e}"))?;
+            let mut clean_lines = Vec::with_capacity(15_000);
+            for line in body.lines() {
+                if clean_lines.len() >= 15_000 {
+                    break;
+                }
+                let w = line.split_whitespace().next().unwrap_or("").trim().to_ascii_lowercase();
+                if w.len() >= 2 && w.len() <= 26 && w.is_ascii() && w.bytes().all(|b| b.is_ascii_alphabetic()) {
+                    clean_lines.push(w);
+                }
+            }
+            if clean_lines.is_empty() {
+                return Err("Downloaded wordlist was empty.".into());
+            }
+            std::fs::write(&path, clean_lines.join("\n"))
+                .map_err(|e| format!("Save failed: {e}"))?;
+        }
+    }
+
+    let next_cfg = {
+        let mut g = state
+            .hook
+            .lock()
+            .map_err(|_| "State unavailable.".to_string())?;
+        if enabled {
+            if !g.config.enabled_langs.iter().any(|l| l == &c) {
+                g.config.enabled_langs.push(c);
+            }
+        } else {
+            g.config.enabled_langs.retain(|l| l != &c);
+        }
+        save_config(&g.config)?;
+        let langs = g.config.enabled_langs.clone();
+        g.dict.load_extra_langs(&langs);
+        g.config.clone()
+    };
+    let _ = app.emit("config-changed", &next_cfg);
+    Ok(next_cfg)
+}
+
+fn parse_semver(s: &str) -> (u32, u32, u32) {
+    let clean = s.trim().trim_start_matches('v');
+    let mut parts = clean.split('.').map(|p| p.parse::<u32>().unwrap_or(0));
+    (
+        parts.next().unwrap_or(0),
+        parts.next().unwrap_or(0),
+        parts.next().unwrap_or(0),
+    )
+}
+
+#[tauri::command]
+async fn check_for_update() -> Result<UpdateInfoDto, String> {
+    let current = env!("CARGO_PKG_VERSION").to_string();
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(10))
+        .user_agent("Neat-App")
+        .build()
+        .map_err(|e| format!("HTTP error: {e}"))?;
+    let resp = client
+        .get("https://api.github.com/repos/4rika/neat/releases/latest")
+        .send()
+        .await
+        .map_err(|e| format!("Network error: {e}"))?;
+    if !resp.status().is_success() {
+        return Err(format!("GitHub returned {}", resp.status()));
+    }
+    let val: serde_json::Value = resp.json().await.map_err(|e| format!("Parse error: {e}"))?;
+    let latest_tag = val
+        .get("tag_name")
+        .and_then(|v| v.as_str())
+        .unwrap_or(&current)
+        .to_string();
+    let url = val
+        .get("html_url")
+        .and_then(|v| v.as_str())
+        .unwrap_or("https://github.com/4rika/neat/releases/latest")
+        .to_string();
+    let has_update = parse_semver(&latest_tag) > parse_semver(&current);
+    Ok(UpdateInfoDto {
+        current,
+        latest: latest_tag.trim_start_matches('v').to_string(),
+        has_update,
+        url,
+    })
+}
+
+#[tauri::command]
+fn open_url(url: String) -> Result<(), String> {
+    if !url.starts_with("https://github.com/4rika/neat") {
+        return Err("Refused unexpected URL.".into());
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        std::process::Command::new("explorer.exe")
+            .arg(&url)
+            .creation_flags(0x0800_0000)
+            .spawn()
+            .map_err(|e| format!("Failed opening browser: {e}"))?;
+    }
     Ok(())
 }
 
@@ -414,7 +675,15 @@ fn main() {
             open_custom_dict,
             reload_custom_dict,
             get_learned_count,
-            clear_learned_dict
+            clear_learned_dict,
+            get_learned_fixes,
+            remove_learned_fix,
+            export_dictionary_backup,
+            import_dictionary_backup,
+            get_language_packs,
+            toggle_language_pack,
+            check_for_update,
+            open_url
         ])
         .setup(move |app| {
             let handle = app.handle().clone();
@@ -440,9 +709,19 @@ fn main() {
                 cfg.auto_fix,
                 None::<&str>,
             )?;
+            let pause_app_item = MenuItem::with_id(
+                app,
+                "pause_app",
+                "Pause in Last App",
+                true,
+                None::<&str>,
+            )?;
             let sep = PredefinedMenuItem::separator(app)?;
             let quit_item = MenuItem::with_id(app, "quit", "Quit", true, None::<&str>)?;
-            let menu = Menu::with_items(app, &[&open_item, &live_item, &autofix_item, &sep, &quit_item])?;
+            let menu = Menu::with_items(
+                app,
+                &[&open_item, &live_item, &autofix_item, &pause_app_item, &sep, &quit_item],
+            )?;
 
             if let Ok(mut g) = app.state::<AppState>().live_item.lock() {
                 *g = Some(live_item);
@@ -458,7 +737,7 @@ fn main() {
 
             let _tray = TrayIconBuilder::new()
                 .icon(icon)
-                .tooltip("Neat")
+                .tooltip(concat!("Neat v", env!("CARGO_PKG_VERSION")))
                 .menu(&menu)
                 .show_menu_on_left_click(false)
                 .on_tray_icon_event(|tray, event| {
@@ -495,6 +774,25 @@ fn main() {
                         if let Some(cfg) = next {
                             sync_tray_checks(app, &cfg);
                             let _ = app.emit("config-changed", &cfg);
+                        }
+                    }
+                    "pause_app" => {
+                        let exe = win_hook::last_active_exe();
+                        if !exe.is_empty() {
+                            let st = app.state::<AppState>();
+                            let next = st.hook.lock().ok().map(|mut g| {
+                                if !g.config.blocked_apps.iter().any(|b| b == &exe) {
+                                    g.config.blocked_apps.push(exe.clone());
+                                    g.config.blocked_apps.sort();
+                                    let _ = save_config(&g.config);
+                                    sync_blocked_lower(&mut g);
+                                }
+                                g.config.clone()
+                            });
+                            if let Some(cfg) = next {
+                                native_overlay::hide();
+                                let _ = app.emit("config-changed", &cfg);
+                            }
                         }
                     }
                     "quit" => {
