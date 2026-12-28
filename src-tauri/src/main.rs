@@ -245,6 +245,18 @@ fn main() {
             } => {
                 win_hook::apply_accepted_suggestion(original, replacement);
             }
+            OverlayAction::AddWord { word } => {
+                win_hook::clear_suggestion_state();
+                if let Ok(mut g) = app.state::<AppState>().hook.lock() {
+                    if let Ok(changed) = g.dict.add_custom_allow(&word) {
+                        if changed {
+                            if let Some(json) = g.dict.snapshot_learned_json() {
+                                std::thread::spawn(move || dict::write_learned_json(&json));
+                            }
+                        }
+                    }
+                }
+            }
             OverlayAction::RunAi {
                 mode,
                 text,
@@ -302,11 +314,17 @@ fn main() {
         }
     });
 
-    // Give the overlay thread a moment to create its HWND for mouse outside-click hit-testing.
+    // Give the overlay thread a moment to create its HWNDs for mouse outside-click hit-testing.
     for _ in 0..20 {
         let oh = native_overlay::overlay_hwnd();
-        if oh != 0 {
+        let ph = native_overlay::pill_hwnd();
+        let ch = native_overlay::card_hwnd();
+        let ah = native_overlay::ask_hwnd();
+        if oh != 0 && ph != 0 && ch != 0 && ah != 0 {
             win_hook::set_overlay_hwnd(oh);
+            win_hook::set_pill_hwnd(ph);
+            win_hook::set_card_hwnd(ch);
+            win_hook::set_ask_hwnd(ah);
             break;
         }
         std::thread::sleep(std::time::Duration::from_millis(10));
@@ -314,14 +332,19 @@ fn main() {
 
     let hook_state = win_hook::start_hook(initial_cfg.clone(), move |ev, text_opt| {
         let oh = native_overlay::overlay_hwnd();
-        if oh != 0 {
-            win_hook::set_overlay_hwnd(oh);
-        }
+        let ph = native_overlay::pill_hwnd();
+        let ch = native_overlay::card_hwnd();
+        let ah = native_overlay::ask_hwnd();
+        if oh != 0 { win_hook::set_overlay_hwnd(oh); }
+        if ph != 0 { win_hook::set_pill_hwnd(ph); }
+        if ch != 0 { win_hook::set_card_hwnd(ch); }
+        if ah != 0 { win_hook::set_ask_hwnd(ah); }
         match ev {
             HookEvent::Suggest { payload, .. } => {
                 native_overlay::show_suggest(
                     payload.original,
                     payload.candidates,
+                    payload.is_typo,
                     payload.x,
                     payload.y,
                     payload.caret_h,

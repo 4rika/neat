@@ -461,6 +461,41 @@ impl Dictionary {
         self.custom_allow.len() + self.custom_map.len()
     }
 
+    /// Persist a word to custom_words.txt and allow it immediately in memory.
+    /// Returns true if the word was newly added (or a learned fix was cleared).
+    pub fn add_custom_allow(&mut self, raw: &str) -> Result<bool, String> {
+        let clean = raw.trim();
+        if clean.len() < 2
+            || clean.len() > 28
+            || !clean.bytes().all(|b| b.is_ascii_alphabetic() || b == b'\'')
+        {
+            return Ok(false);
+        }
+        let lower = clean.to_ascii_lowercase();
+        let removed_fix = self.learned.fixes.remove(&lower).is_some();
+        let inserted = self.custom_allow.insert(lower.clone());
+
+        let path = ensure_custom_dict_file()?;
+        let existing = std::fs::read_to_string(&path).unwrap_or_default();
+        let already_in_file = existing.lines().any(|line| {
+            let t = line.trim();
+            !t.is_empty()
+                && !t.starts_with('#')
+                && !t.contains('=')
+                && t.eq_ignore_ascii_case(&lower)
+        });
+        if !already_in_file {
+            let mut content = existing;
+            if !content.is_empty() && !content.ends_with('\n') {
+                content.push('\n');
+            }
+            content.push_str(clean);
+            content.push('\n');
+            std::fs::write(&path, content).map_err(|e| format!("Failed to save word: {e}"))?;
+        }
+        Ok(inserted || removed_fix)
+    }
+
     /// Record a word the user typed or accepted so Neat adapts to personal vocabulary and pairs.
     /// Returns true when the dirty threshold is reached and caller should flush asynchronously.
     pub fn learn_word(&mut self, prev_word: Option<&str>, word: &str) -> bool {
@@ -949,8 +984,17 @@ impl Dictionary {
         }
 
         best.sort_by_key(|&(_, _, score)| score);
+        let top_word = &best[0].0;
         let top_rank = best[0].1;
-        let confident = if from_edit1 && lower.len() >= 4 {
+        // Avoid auto-fixing Indonesian affix words (e.g. "kelindung" vs "pelindung")
+        // where only the first letter differs from an Indonesian-only dictionary entry.
+        let id_prefix_swap = lower.len() >= 5
+            && lower.len() == top_word.len()
+            && lower.as_bytes()[0] != top_word.as_bytes()[0]
+            && lower[1..] == top_word[1..]
+            && self.id_rank.contains_key(top_word.as_str())
+            && !self.en_rank.contains_key(top_word.as_str());
+        let confident = if from_edit1 && lower.len() >= 4 && !id_prefix_swap {
             match best.get(1) {
                 None => top_rank < 6_500,
                 Some(&(_, second_rank, _)) => {
@@ -1204,5 +1248,17 @@ mod tests {
         // Correct pairs & Indonesian words stay untouched.
         assert!(d.check_phrase_grammar("an", "email").is_none());
         assert!(d.check_phrase_grammar("a", "university").is_none());
+    }
+
+    #[test]
+    fn does_not_autofix_indonesian_prefix_swap() {
+        let mut d = Dictionary::load();
+        let s = d.suggest("kelindung", None).expect("suggests pelindung");
+        assert_eq!(s.candidates[0], "pelindung");
+        assert!(s.is_typo);
+        assert!(!s.confident, "must not auto-fix kelindung -> pelindung");
+
+        d.custom_allow.insert("kelindung".into());
+        assert!(d.suggest("kelindung", None).is_none());
     }
 }

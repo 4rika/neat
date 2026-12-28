@@ -58,9 +58,24 @@ static HOOK_STATE: OnceLock<Arc<Mutex<SharedHookState>>> = OnceLock::new();
 static HOOK_TX: OnceLock<Sender<HookEvent>> = OnceLock::new();
 static SUGGEST_SEQ: AtomicU64 = AtomicU64::new(0);
 static OVERLAY_HWND: AtomicIsize = AtomicIsize::new(0);
+static PILL_HWND: AtomicIsize = AtomicIsize::new(0);
+static CARD_HWND: AtomicIsize = AtomicIsize::new(0);
+static ASK_HWND: AtomicIsize = AtomicIsize::new(0);
 
 pub fn set_overlay_hwnd(hwnd: isize) {
     OVERLAY_HWND.store(hwnd, Ordering::Relaxed);
+}
+
+pub fn set_pill_hwnd(hwnd: isize) {
+    PILL_HWND.store(hwnd, Ordering::Relaxed);
+}
+
+pub fn set_card_hwnd(hwnd: isize) {
+    CARD_HWND.store(hwnd, Ordering::Relaxed);
+}
+
+pub fn set_ask_hwnd(hwnd: isize) {
+    ASK_HWND.store(hwnd, Ordering::Relaxed);
 }
 
 const BLOCKED_APPS: &[&str] = &[
@@ -245,6 +260,9 @@ pub fn clear_suggestion_state() {
         if let Ok(mut g) = st.lock() {
             g.current_word.clear();
             g.active_suggestion = None;
+            g.selected_idx = 0;
+            g.user_picked_pill = false;
+            g.last_autofix = None;
         }
     }
 }
@@ -305,23 +323,32 @@ fn run_windows_hook_loop() {
 unsafe extern "system" fn ll_mouse_proc(code: i32, wparam: usize, lparam: isize) -> isize {
     use windows_sys::Win32::Foundation::RECT;
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        CallNextHookEx, GetWindowRect, MSLLHOOKSTRUCT, WM_LBUTTONDOWN, WM_RBUTTONDOWN,
+        CallNextHookEx, GetWindowRect, IsWindowVisible, MSLLHOOKSTRUCT, WM_LBUTTONDOWN,
+        WM_RBUTTONDOWN,
     };
 
     if code >= 0 && (wparam as u32 == WM_LBUTTONDOWN || wparam as u32 == WM_RBUTTONDOWN) {
         if let (Some(state_arc), Some(tx)) = (HOOK_STATE.get(), HOOK_TX.get()) {
             let ms = &*(lparam as *const MSLLHOOKSTRUCT);
-            let oh = OVERLAY_HWND.load(Ordering::Relaxed);
-            let inside_overlay = if oh != 0 {
+            let ph = PILL_HWND.load(Ordering::Relaxed);
+            let ch = CARD_HWND.load(Ordering::Relaxed);
+            let ah = ASK_HWND.load(Ordering::Relaxed);
+            let pt_in_hwnd = |h: isize| -> bool {
+                if h == 0 {
+                    return false;
+                }
+                let hw = h as windows_sys::Win32::Foundation::HWND;
+                if IsWindowVisible(hw) == 0 {
+                    return false;
+                }
                 let mut rc: RECT = std::mem::zeroed();
-                GetWindowRect(oh as windows_sys::Win32::Foundation::HWND, &mut rc) != 0
+                GetWindowRect(hw, &mut rc) != 0
                     && ms.pt.x >= rc.left
                     && ms.pt.x <= rc.right
                     && ms.pt.y >= rc.top
                     && ms.pt.y <= rc.bottom
-            } else {
-                false
             };
+            let inside_overlay = pt_in_hwnd(ph) || pt_in_hwnd(ch) || pt_in_hwnd(ah);
 
             if !inside_overlay {
                 if let Ok(mut g) = state_arc.try_lock() {
@@ -410,7 +437,10 @@ unsafe extern "system" fn ll_keyboard_proc(code: i32, wparam: usize, lparam: isi
     let fg_id = fg as isize;
     if is_blocked_foreground(fg, state_arc.lock().ok().map(|g| g.own_pid).unwrap_or(0)) {
         if let Ok(mut g) = state_arc.lock() {
-            let had_any = g.active_suggestion.is_some() || (g.select_open && fg_id != OVERLAY_HWND.load(Ordering::Relaxed));
+            let own_fg = fg_id == OVERLAY_HWND.load(Ordering::Relaxed)
+                || fg_id == CARD_HWND.load(Ordering::Relaxed)
+                || fg_id == ASK_HWND.load(Ordering::Relaxed);
+            let had_any = g.active_suggestion.is_some() || (g.select_open && !own_fg);
             g.current_word.clear();
             g.line_words.clear();
             g.just_spaced = false;
