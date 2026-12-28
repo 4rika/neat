@@ -396,16 +396,43 @@ fn set_tray_update_label(app: &AppHandle, text: &str) {
 }
 
 #[cfg(windows)]
-fn confirm_update_dialog(latest: &str, current: &str) -> bool {
+fn format_update_notes(body: Option<&str>, latest: &str) -> Option<String> {
+    let raw = body?.trim().replace("\r\n", "\n");
+    if raw.is_empty()
+        || raw.eq_ignore_ascii_case(&format!("Neat v{latest}"))
+        || raw.eq_ignore_ascii_case(&format!("Neat {latest}"))
+    {
+        return None;
+    }
+    const MAX_CHARS: usize = 450;
+    if raw.chars().count() > MAX_CHARS {
+        let mut clipped: String = raw.chars().take(MAX_CHARS).collect();
+        if let Some(pos) = clipped.rfind(['\n', ' ']) {
+            if pos > MAX_CHARS / 2 {
+                clipped.truncate(pos);
+            }
+        }
+        Some(format!("{}…", clipped.trim_end()))
+    } else {
+        Some(raw)
+    }
+}
+
+#[cfg(windows)]
+fn confirm_update_dialog(latest: &str, current: &str, notes: Option<&str>) -> bool {
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         MessageBoxW, IDYES, MB_ICONINFORMATION, MB_SETFOREGROUND, MB_TOPMOST, MB_YESNO,
     };
     let title: Vec<u16> = "Neat Update\0".encode_utf16().collect();
-    let msg: Vec<u16> = format!(
-        "Neat v{latest} is available (installed: v{current}).\n\nDownload, install, and restart now?\0"
-    )
-    .encode_utf16()
-    .collect();
+    let body = match format_update_notes(notes, latest) {
+        Some(text) => format!(
+            "Neat v{latest} is available (installed: v{current}).\n\nWhat's new in v{latest}:\n{text}\n\nDownload, install, and restart now?\0"
+        ),
+        None => format!(
+            "Neat v{latest} is available (installed: v{current}).\n\nDownload, install, and restart now?\0"
+        ),
+    };
+    let msg: Vec<u16> = body.encode_utf16().collect();
     let res = unsafe {
         MessageBoxW(
             std::ptr::null_mut(),
@@ -495,6 +522,7 @@ fn spawn_update_checker(app: AppHandle) {
             if let Ok(updater) = app.updater() {
                 if let Ok(Some(update)) = updater.check().await {
                     let latest = update.version.clone();
+                    let notes = update.body.clone();
                     let current = env!("CARGO_PKG_VERSION").to_string();
                     set_tray_update_label(&app, &format!("Update to v{latest}"));
                     let _ = app.emit(
@@ -523,7 +551,7 @@ fn spawn_update_checker(app: AppHandle) {
                     if should_prompt {
                         let app_for_dl = app.clone();
                         std::thread::spawn(move || {
-                            if confirm_update_dialog(&latest, &current) {
+                            if confirm_update_dialog(&latest, &current, notes.as_deref()) {
                                 tauri::async_runtime::spawn(async move {
                                     if let Err(e) = perform_update_install(app_for_dl).await {
                                         show_update_message("Neat Update", &e, true);
@@ -989,13 +1017,18 @@ fn main() {
                             match updater.check().await {
                                 Ok(Some(update)) => {
                                     let latest = update.version;
+                                    let notes = update.body;
                                     set_tray_update_label(
                                         &app_clone,
                                         &format!("Update to v{latest}"),
                                     );
                                     #[cfg(windows)]
                                     std::thread::spawn(move || {
-                                        if confirm_update_dialog(&latest, &current) {
+                                        if confirm_update_dialog(
+                                            &latest,
+                                            &current,
+                                            notes.as_deref(),
+                                        ) {
                                             tauri::async_runtime::spawn(async move {
                                                 if let Err(e) =
                                                     perform_update_install(app_clone).await
