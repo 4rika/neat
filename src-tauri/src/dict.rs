@@ -1612,7 +1612,9 @@ mod tests {
 
     #[test]
     fn detects_indonesian_and_english_typos() {
-        let d = Dictionary::load();
+        let mut d = Dictionary::load();
+        d.learned.words.clear();
+        d.learned.fixes.clear();
         assert_eq!(d.suggest("tiadk", None).unwrap().candidates[0], "tidak");
         assert_eq!(d.suggest("menegtik", None).unwrap().candidates[0], "mengetik");
         assert_eq!(d.suggest("helo", None).unwrap().candidates[0], "hello");

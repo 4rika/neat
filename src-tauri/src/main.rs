@@ -13,12 +13,16 @@ use std::sync::{Arc, Mutex};
 use tauri::menu::{CheckMenuItem, Menu, MenuItem, PredefinedMenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{AppHandle, Emitter, Manager, RunEvent, WebviewUrl, WebviewWindowBuilder};
+use tauri_plugin_updater::UpdaterExt;
 use win_hook::{HookEvent, SharedHookState};
 
 struct AppState {
     hook: Arc<Mutex<SharedHookState>>,
     live_item: Mutex<Option<CheckMenuItem<tauri::Wry>>>,
     autofix_item: Mutex<Option<CheckMenuItem<tauri::Wry>>>,
+    update_item: Mutex<Option<MenuItem<tauri::Wry>>>,
+    prompted_version: Mutex<String>,
+    updating: Mutex<bool>,
 }
 
 fn open_settings_window(app: &AppHandle) {
@@ -86,7 +90,7 @@ struct LanguagePackDto {
     enabled: bool,
 }
 
-#[derive(serde::Serialize)]
+#[derive(Clone, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 struct UpdateInfoDto {
     current: String,
@@ -375,50 +379,202 @@ async fn toggle_language_pack(
     Ok(next_cfg)
 }
 
-fn parse_semver(s: &str) -> (u32, u32, u32) {
-    let clean = s.trim().trim_start_matches('v');
-    let mut parts = clean.split('.').map(|p| p.parse::<u32>().unwrap_or(0));
-    (
-        parts.next().unwrap_or(0),
-        parts.next().unwrap_or(0),
-        parts.next().unwrap_or(0),
+fn flush_learned(app: &AppHandle) {
+    if let Ok(mut g) = app.state::<AppState>().hook.lock() {
+        if let Some(json) = g.dict.snapshot_learned_json() {
+            dict::write_learned_json(&json);
+        }
+    }
+}
+
+fn set_tray_update_label(app: &AppHandle, text: &str) {
+    if let Ok(g) = app.state::<AppState>().update_item.lock() {
+        if let Some(item) = g.as_ref() {
+            let _ = item.set_text(text);
+        }
+    }
+}
+
+#[cfg(windows)]
+fn confirm_update_dialog(latest: &str, current: &str) -> bool {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        MessageBoxW, IDYES, MB_ICONINFORMATION, MB_SETFOREGROUND, MB_TOPMOST, MB_YESNO,
+    };
+    let title: Vec<u16> = "Neat Update\0".encode_utf16().collect();
+    let msg: Vec<u16> = format!(
+        "Neat v{latest} is available (installed: v{current}).\n\nDownload, install, and restart now?\0"
     )
+    .encode_utf16()
+    .collect();
+    let res = unsafe {
+        MessageBoxW(
+            std::ptr::null_mut(),
+            msg.as_ptr(),
+            title.as_ptr(),
+            MB_YESNO | MB_ICONINFORMATION | MB_TOPMOST | MB_SETFOREGROUND,
+        )
+    };
+    res == IDYES
+}
+
+#[cfg(windows)]
+fn show_update_message(title_s: &str, body_s: &str, is_error: bool) {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        MessageBoxW, MB_ICONERROR, MB_ICONINFORMATION, MB_OK, MB_SETFOREGROUND, MB_TOPMOST,
+    };
+    let title: Vec<u16> = format!("{title_s}\0").encode_utf16().collect();
+    let msg: Vec<u16> = format!("{body_s}\0").encode_utf16().collect();
+    let icon = if is_error { MB_ICONERROR } else { MB_ICONINFORMATION };
+    unsafe {
+        MessageBoxW(
+            std::ptr::null_mut(),
+            msg.as_ptr(),
+            title.as_ptr(),
+            MB_OK | icon | MB_TOPMOST | MB_SETFOREGROUND,
+        );
+    }
+}
+
+async fn perform_update_install(app: AppHandle) -> Result<(), String> {
+    {
+        let st = app.state::<AppState>();
+        let mut guard = st
+            .updating
+            .lock()
+            .map_err(|_| "Updater state unavailable.".to_string())?;
+        if *guard {
+            return Err("Update already in progress.".into());
+        }
+        *guard = true;
+    }
+
+    let result: Result<bool, String> = async {
+        let updater = app
+            .updater()
+            .map_err(|e| format!("Updater init failed: {e}"))?;
+        let Some(update) = updater
+            .check()
+            .await
+            .map_err(|e| format!("Update check failed: {e}"))?
+        else {
+            return Ok(false);
+        };
+        set_tray_update_label(&app, &format!("Downloading v{}…", update.version));
+        update
+            .download_and_install(|_, _| {}, || {})
+            .await
+            .map_err(|e| format!("Update install failed: {e}"))?;
+        Ok(true)
+    }
+    .await;
+
+    if let Ok(mut guard) = app.state::<AppState>().updating.lock() {
+        *guard = false;
+    }
+
+    match result {
+        Ok(true) => {
+            flush_learned(&app);
+            app.restart();
+        }
+        Ok(false) => {
+            set_tray_update_label(&app, "Check for Updates");
+            Ok(())
+        }
+        Err(e) => {
+            set_tray_update_label(&app, "Check for Updates");
+            Err(e)
+        }
+    }
+}
+
+fn spawn_update_checker(app: AppHandle) {
+    tauri::async_runtime::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_secs(12)).await;
+        loop {
+            if let Ok(updater) = app.updater() {
+                if let Ok(Some(update)) = updater.check().await {
+                    let latest = update.version.clone();
+                    let current = env!("CARGO_PKG_VERSION").to_string();
+                    set_tray_update_label(&app, &format!("Update to v{latest}"));
+                    let _ = app.emit(
+                        "update-available",
+                        UpdateInfoDto {
+                            current: current.clone(),
+                            latest: latest.clone(),
+                            has_update: true,
+                            url: "https://github.com/4rika/neat/releases/latest".into(),
+                        },
+                    );
+                    let should_prompt = app
+                        .state::<AppState>()
+                        .prompted_version
+                        .lock()
+                        .map(|mut prev| {
+                            if *prev == latest {
+                                false
+                            } else {
+                                *prev = latest.clone();
+                                true
+                            }
+                        })
+                        .unwrap_or(false);
+                    #[cfg(windows)]
+                    if should_prompt {
+                        let app_for_dl = app.clone();
+                        std::thread::spawn(move || {
+                            if confirm_update_dialog(&latest, &current) {
+                                tauri::async_runtime::spawn(async move {
+                                    if let Err(e) = perform_update_install(app_for_dl).await {
+                                        show_update_message("Neat Update", &e, true);
+                                    }
+                                });
+                            }
+                        });
+                    }
+                }
+            }
+            tokio::time::sleep(std::time::Duration::from_secs(6 * 3600)).await;
+        }
+    });
 }
 
 #[tauri::command]
-async fn check_for_update() -> Result<UpdateInfoDto, String> {
+async fn check_for_update(app: AppHandle) -> Result<UpdateInfoDto, String> {
     let current = env!("CARGO_PKG_VERSION").to_string();
-    let client = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(10))
-        .user_agent("Neat-App")
-        .build()
-        .map_err(|e| format!("HTTP error: {e}"))?;
-    let resp = client
-        .get("https://api.github.com/repos/4rika/neat/releases/latest")
-        .send()
+    let updater = app
+        .updater()
+        .map_err(|e| format!("Updater init failed: {e}"))?;
+    match updater
+        .check()
         .await
-        .map_err(|e| format!("Network error: {e}"))?;
-    if !resp.status().is_success() {
-        return Err(format!("GitHub returned {}", resp.status()));
+        .map_err(|e| format!("Update check failed: {e}"))?
+    {
+        Some(update) => {
+            let latest = update.version;
+            set_tray_update_label(&app, &format!("Update to v{latest}"));
+            Ok(UpdateInfoDto {
+                current,
+                latest,
+                has_update: true,
+                url: "https://github.com/4rika/neat/releases/latest".into(),
+            })
+        }
+        None => {
+            set_tray_update_label(&app, "Check for Updates");
+            Ok(UpdateInfoDto {
+                current: current.clone(),
+                latest: current,
+                has_update: false,
+                url: "https://github.com/4rika/neat/releases/latest".into(),
+            })
+        }
     }
-    let val: serde_json::Value = resp.json().await.map_err(|e| format!("Parse error: {e}"))?;
-    let latest_tag = val
-        .get("tag_name")
-        .and_then(|v| v.as_str())
-        .unwrap_or(&current)
-        .to_string();
-    let url = val
-        .get("html_url")
-        .and_then(|v| v.as_str())
-        .unwrap_or("https://github.com/4rika/neat/releases/latest")
-        .to_string();
-    let has_update = parse_semver(&latest_tag) > parse_semver(&current);
-    Ok(UpdateInfoDto {
-        current,
-        latest: latest_tag.trim_start_matches('v').to_string(),
-        has_update,
-        url,
-    })
+}
+
+#[tauri::command]
+async fn install_update(app: AppHandle) -> Result<(), String> {
+    perform_update_install(app).await
 }
 
 #[tauri::command]
@@ -661,10 +817,14 @@ fn main() {
     });
 
     let app = tauri::Builder::default()
+        .plugin(tauri_plugin_updater::Builder::new().build())
         .manage(AppState {
             hook: hook_state,
             live_item: Mutex::new(None),
             autofix_item: Mutex::new(None),
+            update_item: Mutex::new(None),
+            prompted_version: Mutex::new(String::new()),
+            updating: Mutex::new(false),
         })
         .invoke_handler(tauri::generate_handler![
             get_config,
@@ -683,6 +843,7 @@ fn main() {
             get_language_packs,
             toggle_language_pack,
             check_for_update,
+            install_update,
             open_url
         ])
         .setup(move |app| {
@@ -716,11 +877,26 @@ fn main() {
                 true,
                 None::<&str>,
             )?;
+            let update_item = MenuItem::with_id(
+                app,
+                "update_action",
+                "Check for Updates",
+                true,
+                None::<&str>,
+            )?;
             let sep = PredefinedMenuItem::separator(app)?;
             let quit_item = MenuItem::with_id(app, "quit", "Quit", true, None::<&str>)?;
             let menu = Menu::with_items(
                 app,
-                &[&open_item, &live_item, &autofix_item, &pause_app_item, &sep, &quit_item],
+                &[
+                    &open_item,
+                    &live_item,
+                    &autofix_item,
+                    &pause_app_item,
+                    &update_item,
+                    &sep,
+                    &quit_item,
+                ],
             )?;
 
             if let Ok(mut g) = app.state::<AppState>().live_item.lock() {
@@ -728,6 +904,9 @@ fn main() {
             }
             if let Ok(mut g) = app.state::<AppState>().autofix_item.lock() {
                 *g = Some(autofix_item);
+            }
+            if let Ok(mut g) = app.state::<AppState>().update_item.lock() {
+                *g = Some(update_item);
             }
 
             let icon = app
@@ -795,12 +974,60 @@ fn main() {
                             }
                         }
                     }
-                    "quit" => {
-                        if let Ok(mut g) = app.state::<AppState>().hook.lock() {
-                            if let Some(json) = g.dict.snapshot_learned_json() {
-                                dict::write_learned_json(&json);
+                    "update_action" => {
+                        let app_clone = app.clone();
+                        tauri::async_runtime::spawn(async move {
+                            let current = env!("CARGO_PKG_VERSION").to_string();
+                            let updater = match app_clone.updater() {
+                                Ok(u) => u,
+                                Err(e) => {
+                                    #[cfg(windows)]
+                                    show_update_message("Neat Update", &e.to_string(), true);
+                                    return;
+                                }
+                            };
+                            match updater.check().await {
+                                Ok(Some(update)) => {
+                                    let latest = update.version;
+                                    set_tray_update_label(
+                                        &app_clone,
+                                        &format!("Update to v{latest}"),
+                                    );
+                                    #[cfg(windows)]
+                                    std::thread::spawn(move || {
+                                        if confirm_update_dialog(&latest, &current) {
+                                            tauri::async_runtime::spawn(async move {
+                                                if let Err(e) =
+                                                    perform_update_install(app_clone).await
+                                                {
+                                                    show_update_message("Neat Update", &e, true);
+                                                }
+                                            });
+                                        }
+                                    });
+                                }
+                                Ok(None) => {
+                                    set_tray_update_label(&app_clone, "Check for Updates");
+                                    #[cfg(windows)]
+                                    show_update_message(
+                                        "Neat",
+                                        &format!("You're up to date (v{current})."),
+                                        false,
+                                    );
+                                }
+                                Err(e) => {
+                                    #[cfg(windows)]
+                                    show_update_message(
+                                        "Neat Update",
+                                        &format!("Update check failed: {e}"),
+                                        true,
+                                    );
+                                }
                             }
-                        }
+                        });
+                    }
+                    "quit" => {
+                        flush_learned(app);
                         app.exit(0);
                     }
                     _ => {}
@@ -809,6 +1036,7 @@ fn main() {
 
             #[cfg(windows)]
             spawn_wake_listener(handle.clone());
+            spawn_update_checker(handle.clone());
 
             // Open Settings on first run when API key is empty.
             if cfg.gemini_api_key.trim().is_empty() {

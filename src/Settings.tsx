@@ -49,6 +49,7 @@ export function Settings() {
   const [busyLang, setBusyLang] = useState<string | null>(null);
   const [updateInfo, setUpdateInfo] = useState<UpdateInfo | null>(null);
   const [checkingUpdate, setCheckingUpdate] = useState(false);
+  const [installingUpdate, setInstallingUpdate] = useState(false);
   const [testStatus, setTestStatus] = useState<{
     kind: "idle" | "busy" | "ok" | "err";
     msg: string;
@@ -92,6 +93,10 @@ export function Settings() {
       );
     });
 
+    const unlistenUpdate = listen<UpdateInfo>("update-available", (e) => {
+      setUpdateInfo(e.payload);
+    });
+
     const mq = window.matchMedia("(prefers-color-scheme: dark)");
     const onMq = () => {
       setDraft((cur) => {
@@ -105,6 +110,7 @@ export function Settings() {
     return () => {
       mq.removeEventListener("change", onMq);
       unlisten.then((f) => f());
+      unlistenUpdate.then((f) => f());
     };
   }, []);
 
@@ -263,6 +269,17 @@ export function Settings() {
     }
   };
 
+  const handleInstallUpdate = async () => {
+    setInstallingUpdate(true);
+    showToast("Downloading update…", 10000);
+    try {
+      await invoke("install_update");
+    } catch (err) {
+      showToast(String(err), 5000);
+      setInstallingUpdate(false);
+    }
+  };
+
   const filteredFixes = fixes.filter((f) => {
     const q = fixQuery.trim().toLowerCase();
     if (!q) return true;
@@ -302,13 +319,23 @@ export function Settings() {
                   : `Up to date (v${updateInfo.current})`}
               </span>
               {updateInfo.hasUpdate && (
-                <button
-                  type="button"
-                  className="btn sm primary"
-                  onClick={() => invoke("open_url", { url: updateInfo.url })}
-                >
-                  Open
-                </button>
+                <div className="row-actions">
+                  <button
+                    type="button"
+                    className="btn sm"
+                    onClick={() => invoke("open_url", { url: updateInfo.url })}
+                  >
+                    Notes
+                  </button>
+                  <button
+                    type="button"
+                    className="btn sm primary"
+                    disabled={installingUpdate}
+                    onClick={handleInstallUpdate}
+                  >
+                    {installingUpdate ? "Installing…" : "Install"}
+                  </button>
+                </div>
               )}
             </div>
           )}
