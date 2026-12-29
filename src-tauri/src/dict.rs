@@ -333,8 +333,111 @@ pub struct Dictionary {
     typo_map: HashMap<&'static str, (&'static str, bool)>,
     custom_allow: HashSet<String>,
     custom_map: HashMap<String, String>,
+    custom_mtime: Option<std::time::SystemTime>,
     learned: LearnedData,
     learned_dirty: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CustomEntry {
+    pub key: String,
+    pub value: String,
+    pub kind: String,
+}
+
+fn classify_custom_entry(key: &str, value: &str) -> &'static str {
+    if value.is_empty() {
+        "word"
+    } else if key.starts_with(';') {
+        "snippet"
+    } else {
+        "fix"
+    }
+}
+
+fn parse_custom_entries(raw: &str) -> Vec<CustomEntry> {
+    let mut out = Vec::new();
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        if let Some((bad, good)) = trimmed.split_once('=') {
+            let k = bad.trim();
+            let v = good.trim();
+            if !k.is_empty() && !v.is_empty() {
+                out.push(CustomEntry {
+                    key: k.to_string(),
+                    value: v.to_string(),
+                    kind: classify_custom_entry(k, v).to_string(),
+                });
+            }
+        } else {
+            out.push(CustomEntry {
+                key: trimmed.to_string(),
+                value: String::new(),
+                kind: "word".to_string(),
+            });
+        }
+    }
+    out.reverse();
+    out
+}
+
+fn upsert_custom_text(existing: &str, key: &str, value: &str) -> String {
+    let target_lower = key.to_ascii_lowercase();
+    let new_line = if value.is_empty() {
+        key.to_string()
+    } else {
+        format!("{key}={value}")
+    };
+    let mut lines: Vec<String> = Vec::new();
+    let mut replaced = false;
+    for line in existing.lines() {
+        let t = line.trim();
+        let matches = !t.is_empty()
+            && !t.starts_with('#')
+            && match t.split_once('=') {
+                Some((k, _)) => k.trim().to_ascii_lowercase() == target_lower,
+                None => t.to_ascii_lowercase() == target_lower,
+            };
+        if matches {
+            if !replaced {
+                lines.push(new_line.clone());
+                replaced = true;
+            }
+        } else {
+            lines.push(line.to_string());
+        }
+    }
+    if !replaced {
+        lines.push(new_line);
+    }
+    let mut out = lines.join("\n");
+    out.push('\n');
+    out
+}
+
+fn remove_custom_text(existing: &str, key: &str) -> String {
+    let target_lower = key.to_ascii_lowercase();
+    let lines: Vec<&str> = existing
+        .lines()
+        .filter(|line| {
+            let t = line.trim();
+            if t.is_empty() || t.starts_with('#') {
+                return true;
+            }
+            match t.split_once('=') {
+                Some((k, _)) => k.trim().to_ascii_lowercase() != target_lower,
+                None => t.to_ascii_lowercase() != target_lower,
+            }
+        })
+        .collect();
+    let mut out = lines.join("\n");
+    if !out.is_empty() {
+        out.push('\n');
+    }
+    out
 }
 
 pub fn dicts_dir() -> PathBuf {
@@ -450,6 +553,7 @@ impl Dictionary {
             typo_map,
             custom_allow: HashSet::new(),
             custom_map: HashMap::new(),
+            custom_mtime: None,
             learned,
             learned_dirty: 0,
         };
@@ -513,6 +617,7 @@ impl Dictionary {
         self.custom_allow.clear();
         self.custom_map.clear();
         let path = custom_dict_path();
+        self.custom_mtime = std::fs::metadata(&path).and_then(|m| m.modified()).ok();
         let Ok(raw) = std::fs::read_to_string(&path) else {
             return 0;
         };
@@ -532,6 +637,73 @@ impl Dictionary {
             }
         }
         self.custom_allow.len() + self.custom_map.len()
+    }
+
+    /// Re-reads custom_words.txt only when its file timestamp changes.
+    pub fn reload_custom_if_changed(&mut self) -> bool {
+        let path = custom_dict_path();
+        let mtime = std::fs::metadata(&path).and_then(|m| m.modified()).ok();
+        if mtime != self.custom_mtime {
+            self.reload_custom();
+            return true;
+        }
+        false
+    }
+
+    pub fn list_custom_entries(&self) -> Vec<CustomEntry> {
+        let raw = std::fs::read_to_string(custom_dict_path()).unwrap_or_default();
+        parse_custom_entries(&raw)
+    }
+
+    pub fn upsert_custom_entry(
+        &mut self,
+        trigger: &str,
+        result: &str,
+    ) -> Result<Vec<CustomEntry>, String> {
+        let key = trigger.trim().replace(['\r', '\n'], "");
+        let val = result.trim().replace(['\r', '\n'], " ");
+        if key.is_empty() {
+            return Err("Enter a word or shortcut.".into());
+        }
+        if key.contains('=') {
+            return Err("Trigger cannot contain '='.".into());
+        }
+        if key.contains(' ') {
+            return Err("Trigger cannot contain spaces.".into());
+        }
+        if val.is_empty() {
+            if key.len() < 2
+                || key.len() > 28
+                || !key.bytes().all(|b| b.is_ascii_alphabetic() || b == b'\'')
+            {
+                return Err("Single words must be 2–28 letters.".into());
+            }
+        } else if key.len() > 28 {
+            return Err("Shortcut is too long (max 28 chars).".into());
+        }
+
+        let path = ensure_custom_dict_file()?;
+        let existing = std::fs::read_to_string(&path).unwrap_or_default();
+        let updated = upsert_custom_text(&existing, &key, &val);
+        std::fs::write(&path, &updated).map_err(|e| format!("Failed to save entry: {e}"))?;
+        if val.is_empty() {
+            self.learned.fixes.remove(&key.to_ascii_lowercase());
+        }
+        self.reload_custom();
+        Ok(parse_custom_entries(&updated))
+    }
+
+    pub fn remove_custom_entry(&mut self, trigger: &str) -> Result<Vec<CustomEntry>, String> {
+        let key = trigger.trim();
+        if key.is_empty() {
+            return Ok(self.list_custom_entries());
+        }
+        let path = ensure_custom_dict_file()?;
+        let existing = std::fs::read_to_string(&path).unwrap_or_default();
+        let updated = remove_custom_text(&existing, key);
+        std::fs::write(&path, &updated).map_err(|e| format!("Failed to remove entry: {e}"))?;
+        self.reload_custom();
+        Ok(parse_custom_entries(&updated))
     }
 
     /// Persist a word to custom_words.txt and allow it immediately in memory.
@@ -565,6 +737,7 @@ impl Dictionary {
             content.push_str(clean);
             content.push('\n');
             std::fs::write(&path, content).map_err(|e| format!("Failed to save word: {e}"))?;
+            self.custom_mtime = std::fs::metadata(&path).and_then(|m| m.modified()).ok();
         }
         Ok(inserted || removed_fix)
     }
@@ -1734,5 +1907,34 @@ mod tests {
         assert!(d.check_phrase_grammar("did", "i").is_none());
         assert!(d.check_phrase_grammar("with", "that").is_none());
         assert!(d.check_phrase_grammar("in", "the").is_none());
+    }
+
+    #[test]
+    fn custom_entry_parse_upsert_and_remove() {
+        let initial = "# Header\nTauri\n;ty=Thank you!\ngh=GitHub\n";
+        let list = parse_custom_entries(initial);
+        assert_eq!(list.len(), 3);
+        assert_eq!(list[0].key, "gh");
+        assert_eq!(list[0].kind, "fix");
+        assert_eq!(list[1].key, ";ty");
+        assert_eq!(list[1].kind, "snippet");
+        assert_eq!(list[2].key, "Tauri");
+        assert_eq!(list[2].kind, "word");
+
+        let added = upsert_custom_text(initial, ";greet", "Hello there, how are you?");
+        assert!(added.contains(";greet=Hello there, how are you?\n"));
+
+        let replaced = upsert_custom_text(&added, ";TY", "Thanks a lot!");
+        let after_replace = parse_custom_entries(&replaced);
+        let ty_hits: Vec<_> = after_replace
+            .iter()
+            .filter(|e| e.key.eq_ignore_ascii_case(";ty"))
+            .collect();
+        assert_eq!(ty_hits.len(), 1);
+        assert_eq!(ty_hits[0].value, "Thanks a lot!");
+
+        let removed = remove_custom_text(&replaced, "TAURI");
+        assert!(removed.starts_with("# Header\n"));
+        assert!(!removed.to_ascii_lowercase().contains("tauri"));
     }
 }

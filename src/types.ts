@@ -19,6 +19,12 @@ export interface LearnedFix {
   good: string;
 }
 
+export interface CustomEntry {
+  key: string;
+  value: string;
+  kind: "word" | "snippet" | "fix";
+}
+
 export interface LanguagePackInfo {
   code: string;
   label: string;

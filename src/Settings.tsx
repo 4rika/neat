@@ -5,6 +5,7 @@ import { listen } from "@tauri-apps/api/event";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import {
   type AppConfig,
+  type CustomEntry,
   type LanguagePackInfo,
   type LearnedFix,
   type ThemeMode,
@@ -38,7 +39,12 @@ export function Settings() {
   const [saved, setSaved] = useState<AppConfig | null>(null);
   const [draft, setDraft] = useState<AppConfig | null>(null);
   const [prevSaved, setPrevSaved] = useState<AppConfig | null>(null);
-  const [view, setView] = useState<"main" | "manage">("main");
+  const [view, setView] = useState<"main" | "manage" | "shortcuts">("main");
+  const [customEntries, setCustomEntries] = useState<CustomEntry[]>([]);
+  const [entryTrigger, setEntryTrigger] = useState("");
+  const [entryResult, setEntryResult] = useState("");
+  const [entryQuery, setEntryQuery] = useState("");
+  const [entryError, setEntryError] = useState("");
   const [showKey, setShowKey] = useState(false);
   const [models, setModels] = useState<string[]>(DEFAULT_MODELS);
   const [learnedCount, setLearnedCount] = useState<number>(0);
@@ -66,6 +72,33 @@ export function Settings() {
     invoke<number>("get_learned_count").then(setLearnedCount).catch(() => {});
     invoke<LearnedFix[]>("get_learned_fixes").then(setFixes).catch(() => {});
     invoke<LanguagePackInfo[]>("get_language_packs").then(setLangs).catch(() => {});
+    invoke<CustomEntry[]>("get_custom_entries").then(setCustomEntries).catch(() => {});
+  };
+
+  const handleSaveEntry = async (e?: React.FormEvent) => {
+    e?.preventDefault();
+    setEntryError("");
+    try {
+      const next = await invoke<CustomEntry[]>("save_custom_entry", {
+        trigger: entryTrigger,
+        result: entryResult,
+      });
+      setCustomEntries(next);
+      setEntryTrigger("");
+      setEntryResult("");
+      showToast("Saved", 2500);
+    } catch (err) {
+      setEntryError(String(err));
+    }
+  };
+
+  const handleRemoveEntry = async (trigger: string) => {
+    try {
+      const next = await invoke<CustomEntry[]>("remove_custom_entry", { trigger });
+      setCustomEntries(next);
+    } catch (err) {
+      showToast(String(err), 3500);
+    }
   };
 
   useEffect(() => {
@@ -286,7 +319,151 @@ export function Settings() {
     return f.bad.toLowerCase().includes(q) || f.good.toLowerCase().includes(q);
   });
 
+  const filteredEntries = customEntries.filter((item) => {
+    const q = entryQuery.trim().toLowerCase();
+    if (!q) return true;
+    return item.key.toLowerCase().includes(q) || item.value.toLowerCase().includes(q);
+  });
+
   const hotkeyLabel = HOTKEYS.find((h) => h.id === draft.aiHotkey)?.label ?? "Alt+Q";
+
+  if (view === "shortcuts") {
+    return (
+      <div className="settings-shell">
+        <header className="settings-header">
+          <button
+            type="button"
+            className="btn sm"
+            onClick={() => setView("main")}
+          >
+            ← Back
+          </button>
+          <span className="manage-title">Shortcuts</span>
+          <button
+            type="button"
+            className="btn sm"
+            onClick={() => invoke("open_custom_dict").catch((err) => showToast(String(err), 4000))}
+          >
+            File
+          </button>
+        </header>
+
+        <form className="field-group" onSubmit={handleSaveEntry}>
+          <div className="field">
+            <label htmlFor="entryTrigger">Type</label>
+            <input
+              id="entryTrigger"
+              className="input"
+              placeholder=";salam or word"
+              value={entryTrigger}
+              onChange={(e) => {
+                setEntryTrigger(e.target.value);
+                if (entryError) setEntryError("");
+              }}
+            />
+          </div>
+          <div className="field">
+            <label htmlFor="entryResult">Result</label>
+            <div className="input-row">
+              <input
+                id="entryResult"
+                className="input"
+                placeholder="Optional (leave empty for word)"
+                value={entryResult}
+                onChange={(e) => {
+                  setEntryResult(e.target.value);
+                  if (entryError) setEntryError("");
+                }}
+              />
+              <button
+                type="submit"
+                className="btn primary"
+                disabled={!entryTrigger.trim()}
+              >
+                Add
+              </button>
+            </div>
+          </div>
+          {entryError && <div className="status-line err">{entryError}</div>}
+        </form>
+
+        <section className="field-group shortcut-list-panel">
+          <div className="section-head">
+            <span className="field-title">Saved ({customEntries.length})</span>
+            <button
+              type="button"
+              className="btn sm"
+              onClick={async () => {
+                try {
+                  const n = await invoke<number>("reload_custom_dict");
+                  refreshManageData();
+                  showToast(`Loaded ${n} entries`, 2500);
+                } catch (err) {
+                  showToast(String(err), 3500);
+                }
+              }}
+            >
+              Reload
+            </button>
+          </div>
+          <input
+            className="input"
+            placeholder="Search…"
+            value={entryQuery}
+            onChange={(e) => setEntryQuery(e.target.value)}
+          />
+          <div className="fix-list shortcut-list">
+            {filteredEntries.length === 0 ? (
+              <div className="empty-line">No saved entries</div>
+            ) : (
+              filteredEntries.map((item) => (
+                <div key={item.key.toLowerCase()} className="fix-item">
+                  <button
+                    type="button"
+                    className="entry-pick"
+                    onClick={() => {
+                      setEntryTrigger(item.key);
+                      setEntryResult(item.value);
+                      setEntryError("");
+                    }}
+                  >
+                    {item.value ? (
+                      <>
+                        <span className="fix-bad">{item.key}</span> → {item.value}
+                      </>
+                    ) : (
+                      item.key
+                    )}
+                  </button>
+                  <button
+                    type="button"
+                    className="fix-del"
+                    aria-label={`Remove ${item.key}`}
+                    onClick={() => handleRemoveEntry(item.key)}
+                  >
+                    ×
+                  </button>
+                </div>
+              ))
+            )}
+          </div>
+        </section>
+
+        {toast && (
+          <div className="toast">
+            <span>{toast}</span>
+          </div>
+        )}
+
+        <footer className="footer">
+          <span className="shortcut-hint">Space after trigger</span>
+          <button type="button" className="btn primary" onClick={() => setView("main")}>
+            Done
+          </button>
+        </footer>
+      </div>
+    );
+  }
 
   if (view === "manage") {
     return (
@@ -571,29 +748,12 @@ export function Settings() {
             <button
               type="button"
               className="btn sm"
-              onClick={async () => {
-                try {
-                  await invoke("open_custom_dict");
-                } catch (err) {
-                  setTestStatus({ kind: "err", msg: String(err) });
-                }
+              onClick={() => {
+                refreshManageData();
+                setView("shortcuts");
               }}
             >
-              Edit
-            </button>
-            <button
-              type="button"
-              className="btn sm"
-              onClick={async () => {
-                try {
-                  const n = await invoke<number>("reload_custom_dict");
-                  showToast(`Loaded ${n} custom entries`, 3000);
-                } catch (err) {
-                  setTestStatus({ kind: "err", msg: String(err) });
-                }
-              }}
-            >
-              Reload
+              Shortcuts
             </button>
             <button
               type="button"

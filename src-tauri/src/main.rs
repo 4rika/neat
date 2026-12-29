@@ -99,6 +99,14 @@ struct UpdateInfoDto {
     url: String,
 }
 
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct CustomEntryDto {
+    key: String,
+    value: String,
+    kind: String,
+}
+
 fn sync_blocked_lower(g: &mut SharedHookState) {
     g.blocked_apps_lower = g
         .config
@@ -216,6 +224,66 @@ fn reload_custom_dict(state: tauri::State<AppState>) -> Result<usize, String> {
         .lock()
         .map_err(|_| "State unavailable.".to_string())?;
     Ok(g.dict.reload_custom())
+}
+
+#[tauri::command]
+fn get_custom_entries(state: tauri::State<AppState>) -> Vec<CustomEntryDto> {
+    state
+        .hook
+        .lock()
+        .map(|g| {
+            g.dict
+                .list_custom_entries()
+                .into_iter()
+                .map(|e| CustomEntryDto {
+                    key: e.key,
+                    value: e.value,
+                    kind: e.kind,
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+#[tauri::command]
+fn save_custom_entry(
+    state: tauri::State<AppState>,
+    trigger: String,
+    result: String,
+) -> Result<Vec<CustomEntryDto>, String> {
+    let mut g = state
+        .hook
+        .lock()
+        .map_err(|_| "State unavailable.".to_string())?;
+    let list = g.dict.upsert_custom_entry(&trigger, &result)?;
+    Ok(list
+        .into_iter()
+        .map(|e| CustomEntryDto {
+            key: e.key,
+            value: e.value,
+            kind: e.kind,
+        })
+        .collect())
+}
+
+#[tauri::command]
+fn remove_custom_entry(
+    state: tauri::State<AppState>,
+    trigger: String,
+) -> Result<Vec<CustomEntryDto>, String> {
+    let mut g = state
+        .hook
+        .lock()
+        .map_err(|_| "State unavailable.".to_string())?;
+    let list = g.dict.remove_custom_entry(&trigger)?;
+    Ok(list
+        .into_iter()
+        .map(|e| CustomEntryDto {
+            key: e.key,
+            value: e.value,
+            kind: e.kind,
+        })
+        .collect())
 }
 
 #[tauri::command]
@@ -862,6 +930,9 @@ fn main() {
             list_gemini_models,
             open_custom_dict,
             reload_custom_dict,
+            get_custom_entries,
+            save_custom_entry,
+            remove_custom_entry,
             get_learned_count,
             clear_learned_dict,
             get_learned_fixes,

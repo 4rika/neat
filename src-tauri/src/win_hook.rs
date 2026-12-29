@@ -140,6 +140,7 @@ where
 
     // Worker thread executes OS calls off the hook callback with snappy non-blocking debounce
     // and short caret caching so fast typing stays smooth without hammering cross-process UIA.
+    let state_for_reload = Arc::clone(&state);
     thread::spawn(move || {
         win_overlay::init_caret_thread();
         let mut pending: Option<(SuggestPayload, u64, Instant)> = None;
@@ -174,9 +175,15 @@ where
                     Err(mpsc::RecvTimeoutError::Disconnected) => break,
                 }
             } else {
-                match rx.recv() {
+                match rx.recv_timeout(Duration::from_secs(2)) {
                     Ok(ev) => ev,
-                    Err(_) => break,
+                    Err(mpsc::RecvTimeoutError::Timeout) => {
+                        if let Ok(mut g) = state_for_reload.try_lock() {
+                            g.dict.reload_custom_if_changed();
+                        }
+                        continue;
+                    }
+                    Err(mpsc::RecvTimeoutError::Disconnected) => break,
                 }
             };
 

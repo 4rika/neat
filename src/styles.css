@@ -685,3 +685,37 @@ input:focus-visible {
   padding: 10px 0;
   text-align: center;
 }
+
+.shortcut-list-panel {
+  flex: 1;
+  min-height: 0;
+}
+
+.shortcut-list {
+  flex: 1;
+  max-height: none;
+}
+
+.entry-pick {
+  flex: 1;
+  min-width: 0;
+  border: none;
+  background: transparent;
+  color: var(--text);
+  font-size: 12px;
+  text-align: left;
+  padding: 2px 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.entry-pick:hover {
+  opacity: 0.85;
+}
+
+.shortcut-hint {
+  font-size: 11px;
+  color: var(--text-muted);
+}
