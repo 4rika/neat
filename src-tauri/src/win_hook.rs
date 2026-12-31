@@ -1,7 +1,7 @@
 use crate::config::AppConfig;
 use crate::dict::{Dictionary, Suggestion};
 use crate::win_overlay;
-use std::sync::atomic::{AtomicIsize, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicIsize, AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
@@ -59,6 +59,21 @@ static HOOK_STATE: OnceLock<Arc<Mutex<SharedHookState>>> = OnceLock::new();
 static HOOK_TX: OnceLock<Sender<HookEvent>> = OnceLock::new();
 static SUGGEST_SEQ: AtomicU64 = AtomicU64::new(0);
 static SELECT_ALL_GEN: AtomicU64 = AtomicU64::new(0);
+static LAST_HOOK_TICK: AtomicU32 = AtomicU32::new(0);
+static BLOCKED_APPS_VER: AtomicU64 = AtomicU64::new(1);
+
+pub fn bump_blocked_apps_version() {
+    BLOCKED_APPS_VER.fetch_add(1, Ordering::Relaxed);
+}
+
+#[cfg(windows)]
+fn tick_count() -> u32 {
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetTickCount() -> u32;
+    }
+    unsafe { GetTickCount() }
+}
 static OVERLAY_HWND: AtomicIsize = AtomicIsize::new(0);
 static PILL_HWND: AtomicIsize = AtomicIsize::new(0);
 static CARD_HWND: AtomicIsize = AtomicIsize::new(0);
@@ -179,8 +194,14 @@ where
                 match rx.recv_timeout(Duration::from_secs(2)) {
                     Ok(ev) => ev,
                     Err(mpsc::RecvTimeoutError::Timeout) => {
-                        if let Ok(mut g) = state_for_reload.try_lock() {
-                            g.dict.reload_custom_if_changed();
+                        let prev_mtime = state_for_reload
+                            .try_lock()
+                            .ok()
+                            .and_then(|g| g.dict.custom_mtime());
+                        if let Some((mtime, raw)) = Dictionary::check_custom_file_update(prev_mtime) {
+                            if let Ok(mut g) = state_for_reload.lock() {
+                                g.dict.apply_custom_raw(&raw, mtime);
+                            }
                         }
                         continue;
                     }
@@ -366,26 +387,70 @@ pub fn apply_accepted_suggestion(original: String, replacement: String) {
 
 #[cfg(windows)]
 fn run_windows_hook_loop() {
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetLastInputInfo, LASTINPUTINFO};
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        DispatchMessageW, GetMessageW, SetWindowsHookExW, TranslateMessage, UnhookWindowsHookEx,
-        MSG, WH_KEYBOARD_LL, WH_MOUSE_LL,
+        DispatchMessageW, GetMessageW, KillTimer, SetTimer, SetWindowsHookExW, TranslateMessage,
+        UnhookWindowsHookEx, MSG, WH_KEYBOARD_LL, WH_MOUSE_LL, WM_TIMER,
     };
 
     unsafe {
-        let kb_hook = SetWindowsHookExW(WH_KEYBOARD_LL, Some(ll_keyboard_proc), std::ptr::null_mut(), 0);
+        LAST_HOOK_TICK.store(tick_count(), Ordering::Relaxed);
+        let mut kb_hook =
+            SetWindowsHookExW(WH_KEYBOARD_LL, Some(ll_keyboard_proc), std::ptr::null_mut(), 0);
         if kb_hook.is_null() {
             return;
         }
-        let ms_hook = SetWindowsHookExW(WH_MOUSE_LL, Some(ll_mouse_proc), std::ptr::null_mut(), 0);
+        let mut ms_hook =
+            SetWindowsHookExW(WH_MOUSE_LL, Some(ll_mouse_proc), std::ptr::null_mut(), 0);
+        let timer_id = SetTimer(std::ptr::null_mut(), 0, 2500, None);
         let mut msg: MSG = std::mem::zeroed();
         while GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) > 0 {
+            if msg.message == WM_TIMER {
+                let mut lii = LASTINPUTINFO {
+                    cbSize: std::mem::size_of::<LASTINPUTINFO>() as u32,
+                    dwTime: 0,
+                };
+                if GetLastInputInfo(&mut lii) != 0 {
+                    let now = tick_count();
+                    let since_input = now.wrapping_sub(lii.dwTime);
+                    let since_hook = now.wrapping_sub(LAST_HOOK_TICK.load(Ordering::Relaxed));
+                    // User is actively typing/mousing, yet our low-level hooks got nothing for >3.5s:
+                    // Windows silently dropped the hook (timeout / sleep / UAC) — self-heal immediately.
+                    if since_input < 2_500 && since_hook > 3_500 {
+                        if !ms_hook.is_null() {
+                            UnhookWindowsHookEx(ms_hook);
+                        }
+                        if !kb_hook.is_null() {
+                            UnhookWindowsHookEx(kb_hook);
+                        }
+                        kb_hook = SetWindowsHookExW(
+                            WH_KEYBOARD_LL,
+                            Some(ll_keyboard_proc),
+                            std::ptr::null_mut(),
+                            0,
+                        );
+                        ms_hook = SetWindowsHookExW(
+                            WH_MOUSE_LL,
+                            Some(ll_mouse_proc),
+                            std::ptr::null_mut(),
+                            0,
+                        );
+                        LAST_HOOK_TICK.store(now, Ordering::Relaxed);
+                    }
+                }
+            }
             TranslateMessage(&msg);
             DispatchMessageW(&msg);
+        }
+        if timer_id != 0 {
+            KillTimer(std::ptr::null_mut(), timer_id);
         }
         if !ms_hook.is_null() {
             UnhookWindowsHookEx(ms_hook);
         }
-        UnhookWindowsHookEx(kb_hook);
+        if !kb_hook.is_null() {
+            UnhookWindowsHookEx(kb_hook);
+        }
     }
 }
 
@@ -398,6 +463,9 @@ unsafe extern "system" fn ll_mouse_proc(code: i32, wparam: usize, lparam: isize)
         WM_RBUTTONDOWN,
     };
 
+    if code >= 0 {
+        LAST_HOOK_TICK.store(tick_count(), Ordering::Relaxed);
+    }
     if code >= 0 && (wparam as u32 == WM_LBUTTONDOWN || wparam as u32 == WM_RBUTTONDOWN) {
         if let (Some(state_arc), Some(tx)) = (HOOK_STATE.get(), HOOK_TX.get()) {
             let ms = &*(lparam as *const MSLLHOOKSTRUCT);
@@ -423,8 +491,10 @@ unsafe extern "system" fn ll_mouse_proc(code: i32, wparam: usize, lparam: isize)
 
             if !inside_overlay {
                 SELECT_ALL_GEN.fetch_add(1, Ordering::Relaxed);
+                let overlay_vis = crate::native_overlay::is_visible();
+                let mut had_any = overlay_vis;
                 if let Ok(mut g) = state_arc.try_lock() {
-                    let had_any = g.active_suggestion.is_some() || g.select_open;
+                    had_any = had_any || g.active_suggestion.is_some() || g.select_open;
                     g.current_word.clear();
                     g.line_words.clear();
                     g.just_spaced = false;
@@ -432,10 +502,11 @@ unsafe extern "system" fn ll_mouse_proc(code: i32, wparam: usize, lparam: isize)
                     g.selected_idx = 0;
                     g.user_picked_pill = false;
                     g.select_open = false;
-                    if had_any {
-                        SUGGEST_SEQ.fetch_add(1, Ordering::Relaxed);
-                        let _ = tx.send(HookEvent::DismissAll);
-                    }
+                }
+                if had_any {
+                    SUGGEST_SEQ.fetch_add(1, Ordering::Relaxed);
+                    crate::native_overlay::hide_fast();
+                    let _ = tx.send(HookEvent::DismissAll);
                 }
             }
         }
@@ -460,6 +531,7 @@ unsafe extern "system" fn ll_keyboard_proc(code: i32, wparam: usize, lparam: isi
     if code < 0 {
         return CallNextHookEx(std::ptr::null_mut(), code, wparam, lparam);
     }
+    LAST_HOOK_TICK.store(tick_count(), Ordering::Relaxed);
 
     let kb = &*(lparam as *const KBDLLHOOKSTRUCT);
     // Ignore our own SendInput keystrokes to prevent feedback loops.
@@ -508,14 +580,11 @@ unsafe extern "system" fn ll_keyboard_proc(code: i32, wparam: usize, lparam: isi
     let caps = (GetAsyncKeyState(VK_CAPITAL as i32) as u16 & 0x0001) != 0;
 
     // Ignore blocked apps (Explorer, terminals, password managers, user-paused apps, our own windows).
+    // Cached per HWND on the hook thread to avoid OpenProcess/QueryFullProcessImageNameW on every key.
     let fg = GetForegroundWindow();
     let fg_id = fg as isize;
-    let (own_pid, user_blocked) = state_arc
-        .lock()
-        .ok()
-        .map(|g| (g.own_pid, g.blocked_apps_lower.clone()))
-        .unwrap_or((0, Vec::new()));
-    let (is_blocked, fg_exe) = inspect_foreground_app(fg, own_pid, &user_blocked);
+    let blk_ver = BLOCKED_APPS_VER.load(Ordering::Relaxed);
+    let (is_blocked, fg_exe) = inspect_foreground_cached(fg, fg_id, blk_ver, state_arc);
     if !fg_exe.is_empty() && !BLOCKED_APPS.contains(&fg_exe.as_str()) {
         let slot = LAST_ACTIVE_EXE.get_or_init(|| Mutex::new(String::new()));
         if let Ok(mut s) = slot.try_lock() {
@@ -525,11 +594,12 @@ unsafe extern "system" fn ll_keyboard_proc(code: i32, wparam: usize, lparam: isi
         }
     }
     if is_blocked {
-        if let Ok(mut g) = state_arc.lock() {
-            let own_fg = fg_id == OVERLAY_HWND.load(Ordering::Relaxed)
-                || fg_id == CARD_HWND.load(Ordering::Relaxed)
-                || fg_id == ASK_HWND.load(Ordering::Relaxed);
-            let had_any = g.active_suggestion.is_some() || (g.select_open && !own_fg);
+        let own_fg = fg_id == OVERLAY_HWND.load(Ordering::Relaxed)
+            || fg_id == CARD_HWND.load(Ordering::Relaxed)
+            || fg_id == ASK_HWND.load(Ordering::Relaxed);
+        let mut had_any = crate::native_overlay::is_visible() && !own_fg;
+        if let Ok(mut g) = state_arc.try_lock() {
+            had_any = had_any || g.active_suggestion.is_some() || (g.select_open && !own_fg);
             g.current_word.clear();
             g.line_words.clear();
             g.just_spaced = false;
@@ -537,17 +607,22 @@ unsafe extern "system" fn ll_keyboard_proc(code: i32, wparam: usize, lparam: isi
             g.last_autofix = None;
             if had_any {
                 g.select_open = false;
-                SUGGEST_SEQ.fetch_add(1, Ordering::Relaxed);
-                let _ = tx.send(HookEvent::DismissAll);
             }
+        }
+        if had_any {
+            SUGGEST_SEQ.fetch_add(1, Ordering::Relaxed);
+            crate::native_overlay::hide_fast();
+            let _ = tx.send(HookEvent::DismissAll);
         }
         return CallNextHookEx(std::ptr::null_mut(), code, wparam, lparam);
     }
 
     // Reset word buffer and hide stale popup when user switches foreground apps.
-    if let Ok(mut g) = state_arc.lock() {
+    if let Ok(mut g) = state_arc.try_lock() {
         if g.last_fg != 0 && g.last_fg != fg_id {
-            let had_any = g.active_suggestion.is_some() || g.select_open;
+            let had_any = g.active_suggestion.is_some()
+                || g.select_open
+                || crate::native_overlay::is_visible();
             g.current_word.clear();
             g.line_words.clear();
             g.prev_word = None;
@@ -557,6 +632,7 @@ unsafe extern "system" fn ll_keyboard_proc(code: i32, wparam: usize, lparam: isi
             g.last_autofix = None;
             if had_any {
                 SUGGEST_SEQ.fetch_add(1, Ordering::Relaxed);
+                crate::native_overlay::hide_fast();
                 let _ = tx.send(HookEvent::DismissAll);
             }
         }
@@ -565,21 +641,24 @@ unsafe extern "system" fn ll_keyboard_proc(code: i32, wparam: usize, lparam: isi
 
     // Esc dismisses either pill or Ctrl+A popup.
     if vk == VK_ESCAPE {
-        if let Ok(mut g) = state_arc.lock() {
-            let had_any = g.active_suggestion.is_some() || g.select_open;
+        let mut had_any = crate::native_overlay::is_visible();
+        if let Ok(mut g) = state_arc.try_lock() {
+            had_any = had_any || g.active_suggestion.is_some() || g.select_open;
             g.current_word.clear();
             g.active_suggestion = None;
             g.select_open = false;
-            if had_any {
-                let _ = tx.send(HookEvent::DismissAll);
-            }
+        }
+        if had_any {
+            SUGGEST_SEQ.fetch_add(1, Ordering::Relaxed);
+            crate::native_overlay::hide_fast();
+            let _ = tx.send(HookEvent::DismissAll);
         }
         return CallNextHookEx(std::ptr::null_mut(), code, wparam, lparam);
     }
 
     // Ctrl+A triggers selection popup on all text (if enabled in Settings; never auto-replaces!).
     let (ctrl_a_on, ai_hk) = state_arc
-        .lock()
+        .try_lock()
         .ok()
         .map(|g| (g.config.ctrl_a_popup, g.config.ai_hotkey.clone()))
         .unwrap_or((true, "alt+q".into()));
@@ -661,16 +740,18 @@ unsafe extern "system" fn ll_keyboard_proc(code: i32, wparam: usize, lparam: isi
 
     // Any other Ctrl/Alt/Win chord (e.g. Ctrl+C, Ctrl+V, Ctrl+X, Ctrl+Z) clears word buffer and dismisses popups.
     if ctrl || alt || win {
-        if let Ok(mut g) = state_arc.lock() {
+        let mut had_any = crate::native_overlay::is_visible();
+        if let Ok(mut g) = state_arc.try_lock() {
             g.current_word.clear();
             let had_sug = g.active_suggestion.take().is_some();
             let had_sel = g.select_open;
             g.select_open = false;
-            if had_sel {
-                let _ = tx.send(HookEvent::DismissAll);
-            } else if had_sug {
-                let _ = tx.send(HookEvent::HideSuggest);
-            }
+            had_any = had_any || had_sug || had_sel;
+        }
+        if had_any {
+            SUGGEST_SEQ.fetch_add(1, Ordering::Relaxed);
+            crate::native_overlay::hide_fast();
+            let _ = tx.send(HookEvent::DismissAll);
         }
         return CallNextHookEx(std::ptr::null_mut(), code, wparam, lparam);
     }
@@ -1051,6 +1132,39 @@ fn update_suggestion_locked(g: &mut SharedHookState, tx: &Sender<HookEvent>) {
             }
         }
     }
+}
+
+#[cfg(windows)]
+fn inspect_foreground_cached(
+    hwnd: windows_sys::Win32::Foundation::HWND,
+    fg_id: isize,
+    blk_ver: u64,
+    state_arc: &Arc<Mutex<SharedHookState>>,
+) -> (bool, String) {
+    thread_local! {
+        static FG_CACHE: std::cell::RefCell<(isize, u64, bool, String)> =
+            const { std::cell::RefCell::new((0, 0, false, String::new())) };
+    }
+    if let Some(hit) = FG_CACHE.with(|c| {
+        let b = c.borrow();
+        if b.0 == fg_id && b.1 == blk_ver && fg_id != 0 {
+            Some((b.2, b.3.clone()))
+        } else {
+            None
+        }
+    }) {
+        return hit;
+    }
+    let (own_pid, user_blocked) = state_arc
+        .try_lock()
+        .ok()
+        .map(|g| (g.own_pid, g.blocked_apps_lower.clone()))
+        .unwrap_or((0, Vec::new()));
+    let (blocked, exe) = inspect_foreground_app(hwnd, own_pid, &user_blocked);
+    FG_CACHE.with(|c| {
+        *c.borrow_mut() = (fg_id, blk_ver, blocked, exe.clone());
+    });
+    (blocked, exe)
 }
 
 #[cfg(windows)]

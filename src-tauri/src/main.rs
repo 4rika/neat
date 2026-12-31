@@ -115,6 +115,7 @@ fn sync_blocked_lower(g: &mut SharedHookState) {
         .map(|s| s.trim().to_ascii_lowercase())
         .filter(|s| !s.is_empty())
         .collect();
+    win_hook::bump_blocked_apps_version();
 }
 
 #[tauri::command]
@@ -555,6 +556,7 @@ async fn perform_update_install(app: AppHandle) -> Result<(), String> {
             return Ok(false);
         };
         set_tray_update_label(&app, &format!("Downloading v{}…", update.version));
+        flush_learned(&app);
         update
             .download_and_install(|_, _| {}, || {})
             .await

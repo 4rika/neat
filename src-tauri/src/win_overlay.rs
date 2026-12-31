@@ -4,7 +4,8 @@ use windows_sys::Win32::Foundation::POINT;
 use windows_sys::Win32::Graphics::Gdi::ClientToScreen;
 #[cfg(windows)]
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    GetCursorPos, GetForegroundWindow, GetGUIThreadInfo, GetWindowThreadProcessId, GUITHREADINFO,
+    GetCursorPos, GetForegroundWindow, GetGUIThreadInfo, GetWindowThreadProcessId, IsHungAppWindow,
+    GUITHREADINFO,
 };
 
 #[cfg(windows)]
@@ -37,7 +38,7 @@ pub fn init_caret_thread() {
 pub fn get_caret_or_cursor_rect() -> (i32, i32, i32) {
     unsafe {
         let fg = GetForegroundWindow();
-        if !fg.is_null() {
+        if !fg.is_null() && IsHungAppWindow(fg) == 0 {
             let tid = GetWindowThreadProcessId(fg, std::ptr::null_mut());
             let mut info: GUITHREADINFO = std::mem::zeroed();
             info.cbSize = std::mem::size_of::<GUITHREADINFO>() as u32;

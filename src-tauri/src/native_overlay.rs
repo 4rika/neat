@@ -440,16 +440,26 @@ const WM_SYNC_STATE: u32 = WM_APP + 17;
 #[cfg(windows)]
 const WM_FOCUS_EDIT: u32 = WM_APP + 18;
 #[cfg(windows)]
+const WM_FORCE_HIDE: u32 = WM_APP + 21;
+#[cfg(windows)]
 const WM_EDIT_SUBMIT: u32 = WM_USER + 42;
 #[cfg(windows)]
 const WM_EDIT_ESCAPE: u32 = WM_USER + 43;
 #[cfg(windows)]
 const ID_ASK_EDIT: isize = 2001;
+#[cfg(windows)]
+const TIMER_FG_WATCH: usize = 1;
 
 #[cfg(windows)]
 static STATE: OnceLock<Arc<Mutex<OverlayInner>>> = OnceLock::new();
 #[cfg(windows)]
 static ORIG_EDIT_PROC: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
+#[cfg(windows)]
+static ROUTER_HWND: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
+#[cfg(windows)]
+static IS_VISIBLE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+#[cfg(windows)]
+static SUGGEST_FG_HWND: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
 
 #[cfg(windows)]
 fn is_system_dark() -> bool {
@@ -718,6 +728,20 @@ pub fn set_ai_result(result: Result<(String, Option<String>), String>) {
 }
 
 #[cfg(windows)]
+pub fn is_visible() -> bool {
+    IS_VISIBLE.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Lock-free hide safe to invoke directly from WH_KEYBOARD_LL / WH_MOUSE_LL hooks.
+#[cfg(windows)]
+pub fn hide_fast() {
+    let hwnd = ROUTER_HWND.load(std::sync::atomic::Ordering::Relaxed);
+    if hwnd != 0 {
+        unsafe { PostMessageW(hwnd as HWND, WM_FORCE_HIDE, 0, 0); }
+    }
+}
+
+#[cfg(windows)]
 pub fn hide() {
     if let Some(st) = STATE.get() {
         let hwnd = {
@@ -854,6 +878,7 @@ fn run_overlay_thread() {
         };
         let scale = if dpi > 0 { dpi as f32 / 96.0 } else { 1.0 };
 
+        ROUTER_HWND.store(hwnd as isize, std::sync::atomic::Ordering::Relaxed);
         if let Some(st) = STATE.get() {
             if let Ok(mut g) = st.lock() {
                 g.hwnd = hwnd as isize;
@@ -1562,6 +1587,12 @@ fn sync_and_layout(focus_edit: bool) {
     }
     match mode {
         OverlayMode::Hidden => unsafe {
+            use windows_sys::Win32::UI::WindowsAndMessaging::KillTimer;
+            IS_VISIBLE.store(false, std::sync::atomic::Ordering::Relaxed);
+            let router = ROUTER_HWND.load(std::sync::atomic::Ordering::Relaxed);
+            if router != 0 {
+                KillTimer(router as HWND, TIMER_FG_WATCH);
+            }
             if !pill_hwnd.is_null() { ShowWindow(pill_hwnd, SW_HIDE); }
             if !card_hwnd.is_null() { ShowWindow(card_hwnd, SW_HIDE); }
             if !ask_host_hwnd.is_null() { ShowWindow(ask_host_hwnd, SW_HIDE); }
@@ -1575,6 +1606,16 @@ fn sync_and_layout(focus_edit: bool) {
         },
         OverlayMode::Suggest { .. } => {
             unsafe {
+                use windows_sys::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, SetTimer};
+                IS_VISIBLE.store(true, std::sync::atomic::Ordering::Relaxed);
+                SUGGEST_FG_HWND.store(
+                    GetForegroundWindow() as isize,
+                    std::sync::atomic::Ordering::Relaxed,
+                );
+                let router = ROUTER_HWND.load(std::sync::atomic::Ordering::Relaxed);
+                if router != 0 {
+                    SetTimer(router as HWND, TIMER_FG_WATCH, 350, None);
+                }
                 if !card_hwnd.is_null() { ShowWindow(card_hwnd, SW_HIDE); }
                 if !ask_host_hwnd.is_null() { ShowWindow(ask_host_hwnd, SW_HIDE); }
             }
@@ -1582,6 +1623,12 @@ fn sync_and_layout(focus_edit: bool) {
         }
         OverlayMode::Select { .. } => {
             unsafe {
+                use windows_sys::Win32::UI::WindowsAndMessaging::KillTimer;
+                IS_VISIBLE.store(true, std::sync::atomic::Ordering::Relaxed);
+                let router = ROUTER_HWND.load(std::sync::atomic::Ordering::Relaxed);
+                if router != 0 {
+                    KillTimer(router as HWND, TIMER_FG_WATCH);
+                }
                 if !pill_hwnd.is_null() { ShowWindow(pill_hwnd, SW_HIDE); }
                 if focus_edit && !edit_hwnd.is_null() {
                     SetWindowTextW(edit_hwnd, wide("").as_ptr());
@@ -1821,6 +1868,37 @@ unsafe extern "system" fn host_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lp
             sync_and_layout(wparam != 0);
             0
         }
+        WM_FORCE_HIDE => {
+            if let Some(st) = STATE.get() {
+                if let Ok(mut g) = st.lock() {
+                    g.mode = OverlayMode::Hidden;
+                    g.hover_idx = None;
+                    g.hits.clear();
+                }
+            }
+            sync_and_layout(false);
+            0
+        }
+        windows_sys::Win32::UI::WindowsAndMessaging::WM_TIMER => {
+            if wparam == TIMER_FG_WATCH {
+                use windows_sys::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
+                let cur_fg = GetForegroundWindow() as isize;
+                let orig_fg = SUGGEST_FG_HWND.load(std::sync::atomic::Ordering::Relaxed);
+                if cur_fg != orig_fg {
+                    if let Some(st) = STATE.get() {
+                        if let Ok(mut g) = st.lock() {
+                            if matches!(g.mode, OverlayMode::Suggest { .. }) {
+                                g.mode = OverlayMode::Hidden;
+                                g.hover_idx = None;
+                                g.hits.clear();
+                            }
+                        }
+                    }
+                    sync_and_layout(false);
+                }
+            }
+            0
+        }
         WM_FOCUS_EDIT => {
             if let Some(st) = STATE.get() {
                 let (ah, eh) = st
@@ -1871,5 +1949,9 @@ pub fn set_suggest_index(_idx: usize) {}
 pub fn show_select(_t: String, _hwnd: isize, _x: i32, _y: i32, _h: i32) {}
 #[cfg(not(windows))]
 pub fn set_ai_result(_r: Result<(String, Option<String>), String>) {}
+#[cfg(not(windows))]
+pub fn is_visible() -> bool { false }
+#[cfg(not(windows))]
+pub fn hide_fast() {}
 #[cfg(not(windows))]
 pub fn hide() {}

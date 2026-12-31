@@ -613,14 +613,28 @@ impl Dictionary {
         self.prefix_index = idx;
     }
 
-    pub fn reload_custom(&mut self) -> usize {
+    pub fn custom_mtime(&self) -> Option<std::time::SystemTime> {
+        self.custom_mtime
+    }
+
+    /// Reads custom_words.txt only if its mtime changed (call outside mutex to avoid blocking hooks).
+    pub fn check_custom_file_update(
+        prev_mtime: Option<std::time::SystemTime>,
+    ) -> Option<(Option<std::time::SystemTime>, String)> {
+        let path = custom_dict_path();
+        let mtime = std::fs::metadata(&path).and_then(|m| m.modified()).ok();
+        if mtime == prev_mtime {
+            return None;
+        }
+        let raw = std::fs::read_to_string(&path).unwrap_or_default();
+        Some((mtime, raw))
+    }
+
+    /// Pure in-memory swap of parsed custom words/snippets (microseconds, zero disk I/O).
+    pub fn apply_custom_raw(&mut self, raw: &str, mtime: Option<std::time::SystemTime>) -> usize {
         self.custom_allow.clear();
         self.custom_map.clear();
-        let path = custom_dict_path();
-        self.custom_mtime = std::fs::metadata(&path).and_then(|m| m.modified()).ok();
-        let Ok(raw) = std::fs::read_to_string(&path) else {
-            return 0;
-        };
+        self.custom_mtime = mtime;
         for line in raw.lines() {
             let trimmed = line.trim();
             if trimmed.is_empty() || trimmed.starts_with('#') {
@@ -639,15 +653,11 @@ impl Dictionary {
         self.custom_allow.len() + self.custom_map.len()
     }
 
-    /// Re-reads custom_words.txt only when its file timestamp changes.
-    pub fn reload_custom_if_changed(&mut self) -> bool {
+    pub fn reload_custom(&mut self) -> usize {
         let path = custom_dict_path();
         let mtime = std::fs::metadata(&path).and_then(|m| m.modified()).ok();
-        if mtime != self.custom_mtime {
-            self.reload_custom();
-            return true;
-        }
-        false
+        let raw = std::fs::read_to_string(&path).unwrap_or_default();
+        self.apply_custom_raw(&raw, mtime)
     }
 
     pub fn list_custom_entries(&self) -> Vec<CustomEntry> {
