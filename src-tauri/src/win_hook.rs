@@ -25,7 +25,7 @@ pub enum HookEvent {
     Suggest { payload: SuggestPayload, seq: u64 },
     SelectIndex(usize),
     HideSuggest,
-    SelectAll { hwnd: isize, x: i32, y: i32, caret_h: i32, release_alt: bool, allow_compose: bool },
+    SelectAll { hwnd: isize, x: i32, y: i32, caret_h: i32, release_alt: bool, allow_compose: bool, seq: u64 },
     DismissAll,
     AcceptCurrent { original: String, replacement: String },
     AutoFix { original: String, replacement: String, delim: char },
@@ -58,6 +58,7 @@ pub struct SharedHookState {
 static HOOK_STATE: OnceLock<Arc<Mutex<SharedHookState>>> = OnceLock::new();
 static HOOK_TX: OnceLock<Sender<HookEvent>> = OnceLock::new();
 static SUGGEST_SEQ: AtomicU64 = AtomicU64::new(0);
+static SELECT_ALL_GEN: AtomicU64 = AtomicU64::new(0);
 static OVERLAY_HWND: AtomicIsize = AtomicIsize::new(0);
 static PILL_HWND: AtomicIsize = AtomicIsize::new(0);
 static CARD_HWND: AtomicIsize = AtomicIsize::new(0);
@@ -228,17 +229,55 @@ where
                     replace_typed_word(remove_len, original, Some(delim));
                     on_event(next_ev, None);
                 }
-                HookEvent::SelectAll { hwnd, release_alt, allow_compose, .. } => {
+                HookEvent::SelectAll { hwnd, release_alt, allow_compose, seq, .. } => {
                     pending = None;
                     cached_caret = None;
+                    let still_valid = || SELECT_ALL_GEN.load(Ordering::Relaxed) == seq;
                     if release_alt {
                         release_alt_keys();
                         thread::sleep(Duration::from_millis(30));
+                    } else if !allow_compose {
+                        // Wait for user to release Ctrl so we never release their physical Ctrl
+                        // or hijack Ctrl+A -> Ctrl+C / Ctrl+V / Ctrl+X.
+                        let wait_start = Instant::now();
+                        while is_ctrl_physically_down() {
+                            if !still_valid() || wait_start.elapsed() >= Duration::from_millis(400) {
+                                break;
+                            }
+                            thread::sleep(Duration::from_millis(15));
+                        }
+                        if !still_valid() || is_ctrl_physically_down() {
+                            continue;
+                        }
+                        // Brief settle window: any immediate C/V/X/Backspace/typing aborts silently.
+                        let settle_start = Instant::now();
+                        while settle_start.elapsed() < Duration::from_millis(110) {
+                            if !still_valid() {
+                                break;
+                            }
+                            thread::sleep(Duration::from_millis(15));
+                        }
                     } else {
-                        thread::sleep(Duration::from_millis(55));
+                        // Explicit AI hotkey (e.g. Ctrl+Shift+A / Ctrl+Space): wait for Ctrl release.
+                        let wait_start = Instant::now();
+                        while is_ctrl_physically_down() {
+                            if !still_valid() || wait_start.elapsed() >= Duration::from_millis(250) {
+                                break;
+                            }
+                            thread::sleep(Duration::from_millis(15));
+                        }
+                        if !still_valid() || is_ctrl_physically_down() {
+                            continue;
+                        }
+                    }
+                    if !still_valid() {
+                        continue;
                     }
                     let (x, y, caret_h) = win_overlay::get_caret_or_cursor_rect();
-                    let captured = capture_selected_text().filter(|t| t.trim().len() >= 2);
+                    let captured = capture_selected_text(Some(seq)).filter(|t| t.trim().len() >= 2);
+                    if !still_valid() {
+                        continue;
+                    }
                     let payload_text = match captured {
                         Some(t) => Some(t),
                         None if allow_compose => Some(String::new()),
@@ -258,6 +297,7 @@ where
                                 caret_h,
                                 release_alt,
                                 allow_compose,
+                                seq,
                             },
                             Some(text),
                         );
@@ -382,6 +422,7 @@ unsafe extern "system" fn ll_mouse_proc(code: i32, wparam: usize, lparam: isize)
             let inside_overlay = pt_in_hwnd(ph) || pt_in_hwnd(ch) || pt_in_hwnd(ah);
 
             if !inside_overlay {
+                SELECT_ALL_GEN.fetch_add(1, Ordering::Relaxed);
                 if let Ok(mut g) = state_arc.try_lock() {
                     let had_any = g.active_suggestion.is_some() || g.select_open;
                     g.current_word.clear();
@@ -455,6 +496,9 @@ unsafe extern "system" fn ll_keyboard_proc(code: i32, wparam: usize, lparam: isi
     ) {
         return CallNextHookEx(std::ptr::null_mut(), code, wparam, lparam);
     }
+
+    // Any real keypress invalidates a pending Ctrl+A popup (so Ctrl+A -> Ctrl+C/V/X never gets hijacked).
+    let key_gen = SELECT_ALL_GEN.fetch_add(1, Ordering::Relaxed) + 1;
 
     let ctrl = (GetAsyncKeyState(VK_CONTROL as i32) as u16 & 0x8000) != 0;
     let shift = (GetAsyncKeyState(VK_SHIFT as i32) as u16 & 0x8000) != 0;
@@ -552,6 +596,7 @@ unsafe extern "system" fn ll_keyboard_proc(code: i32, wparam: usize, lparam: isi
             caret_h: 20,
             release_alt: false,
             allow_compose: false,
+            seq: key_gen,
         });
         return CallNextHookEx(std::ptr::null_mut(), code, wparam, lparam);
     }
@@ -578,6 +623,7 @@ unsafe extern "system" fn ll_keyboard_proc(code: i32, wparam: usize, lparam: isi
             caret_h: 20,
             release_alt: alt,
             allow_compose: true,
+            seq: key_gen,
         });
         return 1; // swallow AI hotkey
     }
@@ -613,11 +659,16 @@ unsafe extern "system" fn ll_keyboard_proc(code: i32, wparam: usize, lparam: isi
         }
     }
 
-    // Any other Ctrl/Alt/Win chord clears word buffer and dismisses popups.
+    // Any other Ctrl/Alt/Win chord (e.g. Ctrl+C, Ctrl+V, Ctrl+X, Ctrl+Z) clears word buffer and dismisses popups.
     if ctrl || alt || win {
         if let Ok(mut g) = state_arc.lock() {
             g.current_word.clear();
-            if g.active_suggestion.take().is_some() {
+            let had_sug = g.active_suggestion.take().is_some();
+            let had_sel = g.select_open;
+            g.select_open = false;
+            if had_sel {
+                let _ = tx.send(HookEvent::DismissAll);
+            } else if had_sug {
                 let _ = tx.send(HookEvent::HideSuggest);
             }
         }
@@ -1223,17 +1274,40 @@ fn send_ctrl_key(vk: u16) {
 }
 
 #[cfg(windows)]
-fn read_clipboard_text() -> Option<String> {
-    use windows_sys::Win32::System::DataExchange::{
-        CloseClipboard, GetClipboardData, OpenClipboard,
+fn is_ctrl_physically_down() -> bool {
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+        GetAsyncKeyState, VK_LCONTROL, VK_RCONTROL,
     };
+    unsafe {
+        (GetAsyncKeyState(VK_LCONTROL as i32) as u16 & 0x8000) != 0
+            || (GetAsyncKeyState(VK_RCONTROL as i32) as u16 & 0x8000) != 0
+    }
+}
+
+#[cfg(windows)]
+fn open_clipboard_retry() -> bool {
+    use windows_sys::Win32::System::DataExchange::OpenClipboard;
+    for attempt in 0..3 {
+        if unsafe { OpenClipboard(std::ptr::null_mut()) } != 0 {
+            return true;
+        }
+        if attempt < 2 {
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
+    false
+}
+
+#[cfg(windows)]
+fn read_clipboard_text() -> Option<String> {
+    use windows_sys::Win32::System::DataExchange::{CloseClipboard, GetClipboardData};
     use windows_sys::Win32::System::Memory::{GlobalLock, GlobalUnlock};
     const CF_UNICODETEXT: u32 = 13;
 
+    if !open_clipboard_retry() {
+        return None;
+    }
     unsafe {
-        if OpenClipboard(std::ptr::null_mut()) == 0 {
-            return None;
-        }
         let h = GetClipboardData(CF_UNICODETEXT);
         let result = if !h.is_null() {
             let ptr = GlobalLock(h) as *const u16;
@@ -1260,15 +1334,15 @@ fn read_clipboard_text() -> Option<String> {
 #[cfg(windows)]
 fn write_clipboard_text(text: &str) -> bool {
     use windows_sys::Win32::System::DataExchange::{
-        CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData,
+        CloseClipboard, EmptyClipboard, SetClipboardData,
     };
     use windows_sys::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
     const CF_UNICODETEXT: u32 = 13;
 
+    if !open_clipboard_retry() {
+        return false;
+    }
     unsafe {
-        if OpenClipboard(std::ptr::null_mut()) == 0 {
-            return false;
-        }
         EmptyClipboard();
         let utf16: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
         let bytes = utf16.len() * 2;
@@ -1291,31 +1365,47 @@ fn write_clipboard_text(text: &str) -> bool {
 }
 
 #[cfg(windows)]
-fn capture_selected_text() -> Option<String> {
+fn capture_selected_text(abort_seq: Option<u64>) -> Option<String> {
     use windows_sys::Win32::System::DataExchange::GetClipboardSequenceNumber;
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::VK_C;
+
+    let still_valid = || {
+        abort_seq.is_none_or(|seq| SELECT_ALL_GEN.load(Ordering::Relaxed) == seq)
+    };
+    if !still_valid() || is_ctrl_physically_down() {
+        return None;
+    }
 
     let prev = read_clipboard_text();
     let seq_before = unsafe { GetClipboardSequenceNumber() };
 
+    if !still_valid() || is_ctrl_physically_down() {
+        return None;
+    }
     send_ctrl_key(VK_C);
 
-    let mut changed = false;
+    let mut seq_after = seq_before;
     for _ in 0..8 {
         thread::sleep(Duration::from_millis(15));
-        if unsafe { GetClipboardSequenceNumber() } != seq_before {
-            changed = true;
+        let cur = unsafe { GetClipboardSequenceNumber() };
+        if cur != seq_before {
+            seq_after = cur;
             break;
         }
+        if !still_valid() {
+            return None;
+        }
     }
-    if !changed {
+    if seq_after == seq_before {
         return None;
     }
 
     let captured = read_clipboard_text();
-    // Restore original clipboard so Neat never clobbers what the user copied.
+    // Only restore previous clipboard if the user didn't start a new copy/keystroke in the meantime.
     if let Some(old) = prev {
-        let _ = write_clipboard_text(&old);
+        if still_valid() && unsafe { GetClipboardSequenceNumber() } == seq_after {
+            let _ = write_clipboard_text(&old);
+        }
     }
     captured
 }

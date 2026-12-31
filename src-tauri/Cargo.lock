@@ -1912,7 +1912,7 @@ dependencies = [
 
 [[package]]
 name = "neat"
-version = "0.2.9"
+version = "0.2.10"
 dependencies = [
  "dirs 5.0.1",
  "reqwest 0.12.28",
