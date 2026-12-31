@@ -18,9 +18,10 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CallWindowProcW, CreateWindowExW, DefWindowProcW, DispatchMessageW, GetMessageW,
     GetWindowLongPtrW, GetWindowTextLengthW, GetWindowTextW, MoveWindow, PostMessageW,
-    RegisterClassExW, SendMessageW, SetForegroundWindow, SetWindowLongPtrW, SetWindowTextW,
-    ShowWindow, TranslateMessage, UpdateLayeredWindow, CS_HREDRAW, CS_VREDRAW, ES_AUTOHSCROLL,
-    GWLP_USERDATA, GWLP_WNDPROC, MSG, SW_HIDE, SW_SHOW, SW_SHOWNOACTIVATE, ULW_ALPHA, WM_APP,
+    RegisterClassExW, SendMessageW, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos,
+    SetWindowTextW, ShowWindow, TranslateMessage, UpdateLayeredWindow, CS_HREDRAW, CS_VREDRAW,
+    ES_AUTOHSCROLL, GWLP_USERDATA, GWLP_WNDPROC, HWND_TOPMOST, MSG, SWP_NOACTIVATE, SWP_NOMOVE,
+    SWP_NOSIZE, SWP_SHOWWINDOW, SW_HIDE, SW_SHOW, ULW_ALPHA, WM_APP,
     WM_CHAR, WM_CTLCOLOREDIT, WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDOWN, WM_MOUSEMOVE, WM_USER,
     WNDCLASSEXW, WS_CHILD, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
     WS_POPUP, WS_TABSTOP, WS_VISIBLE,
@@ -1170,7 +1171,15 @@ fn render_pill_layered(
         let wnd_sz = SIZE { cx: win_w, cy: win_h };
         let bf = BLENDFUNCTION { BlendOp: AC_SRC_OVER as u8, BlendFlags: 0, SourceConstantAlpha: 255, AlphaFormat: AC_SRC_ALPHA as u8 };
         UpdateLayeredWindow(pill_hwnd, screen_dc, &dst_pt, &wnd_sz, mem_dc, &src_pt, 0, &bf, ULW_ALPHA);
-        ShowWindow(pill_hwnd, SW_SHOWNOACTIVATE);
+        SetWindowPos(
+            pill_hwnd,
+            HWND_TOPMOST,
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW,
+        );
 
         gdiplus::GdipDeleteStringFormat(fmt_center);
         gdiplus::GdipDeleteFont(f_chip);
@@ -1486,7 +1495,15 @@ fn render_card_layered(
         let wnd_sz = SIZE { cx: win_w, cy: win_h };
         let bf = BLENDFUNCTION { BlendOp: AC_SRC_OVER as u8, BlendFlags: 0, SourceConstantAlpha: 255, AlphaFormat: AC_SRC_ALPHA as u8 };
         UpdateLayeredWindow(card_hwnd, screen_dc, &dst_pt, &wnd_sz, mem_dc, &src_pt, 0, &bf, ULW_ALPHA);
-        ShowWindow(card_hwnd, SW_SHOWNOACTIVATE);
+        SetWindowPos(
+            card_hwnd,
+            HWND_TOPMOST,
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW,
+        );
 
         if let Some((lx, ly, lw, lh)) = ask_host_rect {
             if !ask_host_hwnd.is_null() {
@@ -1884,7 +1901,7 @@ unsafe extern "system" fn host_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lp
                 use windows_sys::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
                 let cur_fg = GetForegroundWindow() as isize;
                 let orig_fg = SUGGEST_FG_HWND.load(std::sync::atomic::Ordering::Relaxed);
-                if cur_fg != orig_fg {
+                if cur_fg != 0 && orig_fg != 0 && cur_fg != orig_fg {
                     if let Some(st) = STATE.get() {
                         if let Ok(mut g) = st.lock() {
                             if matches!(g.mode, OverlayMode::Suggest { .. }) {

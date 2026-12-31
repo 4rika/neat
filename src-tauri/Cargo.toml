@@ -1,6 +1,6 @@
 [package]
 name = "neat"
-version = "0.2.11"
+version = "0.2.12"
 description = "Neat — Live English typo suggestions and Ctrl+A AI polish"
 authors = ["Neat"]
 edition = "2021"
