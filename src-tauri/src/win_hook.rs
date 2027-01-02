@@ -1108,6 +1108,7 @@ unsafe extern "system" fn ll_keyboard_proc(code: i32, wparam: usize, lparam: isi
             }
 
             g.last_autofix = None;
+            crate::native_overlay::hide_fast();
             let _ = tx.send(HookEvent::HideSuggest);
         }
         return CallNextHookEx(std::ptr::null_mut(), code, wparam, lparam);
@@ -1161,17 +1162,19 @@ fn word_is_nonempty(s: &str) -> bool {
 #[cfg(windows)]
 fn update_suggestion_locked(g: &mut SharedHookState, tx: &Sender<HookEvent>) {
     let seq = SUGGEST_SEQ.fetch_add(1, Ordering::Relaxed) + 1;
-    if !g.config.live_suggest {
-        if g.active_suggestion.take().is_some() {
+    let hide_now = |g: &mut SharedHookState| {
+        if g.active_suggestion.take().is_some() || crate::native_overlay::is_visible() {
+            crate::native_overlay::hide_fast();
             let _ = tx.send(HookEvent::HideSuggest);
         }
+    };
+    if !g.config.live_suggest {
+        hide_now(g);
         return;
     }
 
     if g.current_word.is_empty() {
-        if g.active_suggestion.take().is_some() {
-            let _ = tx.send(HookEvent::HideSuggest);
-        }
+        hide_now(g);
         return;
     }
 
@@ -1205,9 +1208,7 @@ fn update_suggestion_locked(g: &mut SharedHookState, tx: &Sender<HookEvent>) {
             });
         }
         None => {
-            if g.active_suggestion.take().is_some() {
-                let _ = tx.send(HookEvent::HideSuggest);
-            }
+            hide_now(g);
         }
     }
 }

@@ -542,6 +542,19 @@ fn wide(s: &str) -> Vec<u16> {
 }
 
 #[cfg(windows)]
+fn has_emoji_glyph(s: &str) -> bool {
+    s.chars().any(|c| {
+        let u = c as u32;
+        u >= 0x1F000
+            || (0x2600..=0x27BF).contains(&u)
+            || (0x2300..=0x23FF).contains(&u)
+            || (0x2B00..=0x2BFF).contains(&u)
+            || u == 0x200D
+            || u == 0xFE0F
+    })
+}
+
+#[cfg(windows)]
 fn format_add_label(word: &str) -> String {
     if word.chars().count() > 12 {
         let short: String = word.chars().take(11).collect();
@@ -1075,17 +1088,39 @@ fn render_pill_layered(
         let family_name = wide("Segoe UI");
         let mut family = std::ptr::null_mut();
         gdiplus::GdipCreateFontFamilyFromName(family_name.as_ptr(), std::ptr::null_mut(), &mut family);
+        let emoji_family_name = wide("Segoe UI Emoji");
+        let mut emoji_family = std::ptr::null_mut();
+        gdiplus::GdipCreateFontFamilyFromName(
+            emoji_family_name.as_ptr(),
+            std::ptr::null_mut(),
+            &mut emoji_family,
+        );
         let mut f_chip = std::ptr::null_mut();
         let mut f_chip_sel = std::ptr::null_mut();
+        let mut f_emoji = std::ptr::null_mut();
+        let mut f_emoji_sel = std::ptr::null_mut();
         gdiplus::GdipCreateFont(family, px(14.5), 0, gdiplus::UNIT_PIXEL, &mut f_chip);
         gdiplus::GdipCreateFont(family, px(14.5), 1, gdiplus::UNIT_PIXEL, &mut f_chip_sel);
+        if !emoji_family.is_null() {
+            gdiplus::GdipCreateFont(emoji_family, px(14.5), 0, gdiplus::UNIT_PIXEL, &mut f_emoji);
+            gdiplus::GdipCreateFont(emoji_family, px(14.5), 1, gdiplus::UNIT_PIXEL, &mut f_emoji_sel);
+        }
+        let pick_font = |text: &str, sel: bool| {
+            if has_emoji_glyph(text) && !f_emoji.is_null() {
+                if sel && !f_emoji_sel.is_null() { f_emoji_sel } else { f_emoji }
+            } else if sel {
+                f_chip_sel
+            } else {
+                f_chip
+            }
+        };
         let fmt_center = make_fmt(gdiplus::ALIGN_CENTER, gdiplus::ALIGN_CENTER, gdiplus::FMT_FLAG_NO_WRAP, false);
 
         let mut chips: Vec<(f32, f32, HitId, String)> = Vec::with_capacity(4);
         let mut x = pad_x;
         let mut pill_w = pad_x * 2.0;
         for (i, word) in candidates.iter().take(3).enumerate() {
-            let mf = if i == selected_idx { f_chip_sel } else { f_chip };
+            let mf = pick_font(word, i == selected_idx);
             let (tw, _) = gdiplus::measure_str(s_g, word, mf, fmt_center, 400.0);
             let cw = tw + px(26.0);
             chips.push((x, cw, HitId::SuggestChip(i), word.clone()));
@@ -1139,7 +1174,7 @@ fn render_pill_layered(
                     } else if is_hov {
                         gdiplus::fill_round(g, rx, ry, cw, chip_h, chip_h * 0.5, hover_fill);
                     }
-                    let df = if is_sel { f_chip_sel } else { f_chip };
+                    let df = pick_font(&label, is_sel);
                     gdiplus::draw_str(g, &label, df, fmt_center, t_rect, if is_sel || is_hov { text_active } else { text_muted });
                 }
                 HitId::AddWord => {
@@ -1184,6 +1219,15 @@ fn render_pill_layered(
         gdiplus::GdipDeleteStringFormat(fmt_center);
         gdiplus::GdipDeleteFont(f_chip);
         gdiplus::GdipDeleteFont(f_chip_sel);
+        if !f_emoji.is_null() {
+            gdiplus::GdipDeleteFont(f_emoji);
+        }
+        if !f_emoji_sel.is_null() {
+            gdiplus::GdipDeleteFont(f_emoji_sel);
+        }
+        if !emoji_family.is_null() {
+            gdiplus::GdipDeleteFontFamily(emoji_family);
+        }
         gdiplus::GdipDeleteFontFamily(family);
         gdiplus::GdipDeleteGraphics(g);
         gdiplus::GdipDisposeImage(gdip_bmp);
