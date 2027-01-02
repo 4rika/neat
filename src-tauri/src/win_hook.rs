@@ -26,6 +26,7 @@ pub enum HookEvent {
     SelectIndex(usize),
     HideSuggest,
     SelectAll { hwnd: isize, x: i32, y: i32, caret_h: i32, release_alt: bool, allow_compose: bool, seq: u64 },
+    InspectSelection { seq: u64 },
     DismissAll,
     AcceptCurrent { original: String, replacement: String },
     AutoFix { original: String, replacement: String, delim: char },
@@ -212,7 +213,7 @@ where
             match next_ev {
                 HookEvent::Suggest { payload, seq } => {
                     // Snappy debounce so the popup keeps up with fast typing smoothly.
-                    let delay_ms = if payload.is_typo { 35 } else { 55 };
+                    let delay_ms = if payload.is_typo { 28 } else { 40 };
                     pending = Some((payload, seq, Instant::now() + Duration::from_millis(delay_ms)));
                 }
                 HookEvent::HideSuggest | HookEvent::DismissAll => {
@@ -321,6 +322,63 @@ where
                                 seq,
                             },
                             Some(text),
+                        );
+                    }
+                }
+                HookEvent::InspectSelection { seq } => {
+                    pending = None;
+                    let still_valid = || SELECT_ALL_GEN.load(Ordering::Relaxed) == seq;
+                    let settle_start = Instant::now();
+                    while settle_start.elapsed() < Duration::from_millis(160) {
+                        if !still_valid() {
+                            break;
+                        }
+                        thread::sleep(Duration::from_millis(15));
+                    }
+                    if !still_valid() || is_ctrl_physically_down() {
+                        continue;
+                    }
+                    let Some(raw) = capture_selected_text(Some(seq)) else {
+                        continue;
+                    };
+                    if !still_valid() {
+                        continue;
+                    }
+                    let word = raw.trim().to_string();
+                    if word.len() < 2
+                        || word.len() > 28
+                        || word.contains(char::is_whitespace)
+                        || !word.bytes().all(|b| b.is_ascii_alphabetic() || b == b'\'')
+                    {
+                        continue;
+                    }
+                    let sug_opt = state_for_reload.try_lock().ok().and_then(|mut g| {
+                        let sug = g.dict.suggest_bar(&word, None)?;
+                        g.current_word = word.clone();
+                        g.active_suggestion = Some(sug.clone());
+                        g.selected_idx = 0;
+                        g.user_picked_pill = false;
+                        g.last_autofix = None;
+                        Some(sug)
+                    });
+                    if let Some(sug) = sug_opt {
+                        let (x, y, caret_h) = win_overlay::get_caret_or_cursor_rect();
+                        let sseq = SUGGEST_SEQ.fetch_add(1, Ordering::Relaxed) + 1;
+                        on_event(
+                            HookEvent::Suggest {
+                                payload: SuggestPayload {
+                                    visible: true,
+                                    original: sug.original,
+                                    candidates: sug.candidates,
+                                    confident: sug.confident,
+                                    is_typo: sug.is_typo,
+                                    x,
+                                    y,
+                                    caret_h,
+                                },
+                                seq: sseq,
+                            },
+                            None,
                         );
                     }
                 }
@@ -490,7 +548,7 @@ unsafe extern "system" fn ll_mouse_proc(code: i32, wparam: usize, lparam: isize)
             let inside_overlay = pt_in_hwnd(ph) || pt_in_hwnd(ch) || pt_in_hwnd(ah);
 
             if !inside_overlay {
-                SELECT_ALL_GEN.fetch_add(1, Ordering::Relaxed);
+                let click_gen = SELECT_ALL_GEN.fetch_add(1, Ordering::Relaxed) + 1;
                 let overlay_vis = crate::native_overlay::is_visible();
                 let mut had_any = overlay_vis;
                 if let Ok(mut g) = state_arc.try_lock() {
@@ -507,6 +565,26 @@ unsafe extern "system" fn ll_mouse_proc(code: i32, wparam: usize, lparam: isize)
                     SUGGEST_SEQ.fetch_add(1, Ordering::Relaxed);
                     crate::native_overlay::hide_fast();
                     let _ = tx.send(HookEvent::DismissAll);
+                }
+                // Detect double-click on a word to surface the suggestion pill (smartphone feel).
+                if wparam as u32 == WM_LBUTTONDOWN {
+                    thread_local! {
+                        static LAST_CLICK: std::cell::Cell<(u32, i32, i32)> =
+                            const { std::cell::Cell::new((0, 0, 0)) };
+                    }
+                    let now = tick_count();
+                    let dbl_ms = windows_sys::Win32::UI::Input::KeyboardAndMouse::GetDoubleClickTime();
+                    let (prev_t, prev_x, prev_y) = LAST_CLICK.get();
+                    let is_dbl = prev_t != 0
+                        && now.wrapping_sub(prev_t) <= dbl_ms
+                        && (ms.pt.x - prev_x).abs() <= 4
+                        && (ms.pt.y - prev_y).abs() <= 4;
+                    if is_dbl {
+                        LAST_CLICK.set((0, 0, 0));
+                        let _ = tx.send(HookEvent::InspectSelection { seq: click_gen });
+                    } else {
+                        LAST_CLICK.set((now, ms.pt.x, ms.pt.y));
+                    }
                 }
             }
         }
@@ -1099,12 +1177,12 @@ fn update_suggestion_locked(g: &mut SharedHookState, tx: &Sender<HookEvent>) {
 
     let prev = g.prev_word.as_deref();
     let grammar_hit = prev.and_then(|p| g.dict.check_phrase_grammar(p, &g.current_word));
-    let min_len = if g.current_word.starts_with(';') { 2 } else { 3 };
+    let min_len = 2;
     let next_sug = grammar_hit.or_else(|| {
         if g.current_word.len() < min_len {
             None
         } else {
-            g.dict.suggest(&g.current_word, prev)
+            g.dict.suggest_bar(&g.current_word, prev)
         }
     });
     match next_sug {

@@ -910,7 +910,9 @@ fn main() {
                     }
                 });
             }
-            HookEvent::RevertAutoFix { .. } | HookEvent::FlushLearned(_) => {}
+            HookEvent::RevertAutoFix { .. }
+            | HookEvent::FlushLearned(_)
+            | HookEvent::InspectSelection { .. } => {}
         }
     });
 

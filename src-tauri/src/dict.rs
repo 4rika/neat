@@ -1065,8 +1065,13 @@ impl Dictionary {
         let pl = p.to_ascii_lowercase();
         let wl = w.to_ascii_lowercase();
 
-        // 1. Duplicate word (skip valid Indonesian reduplications or short interjections like "ha ha").
-        if pl == wl && wl.len() >= 2 && self.has_english(&wl) && !self.id_rank.contains_key(&wl) {
+        // 1. Duplicate word (skip valid Indonesian reduplications like "orang orang" or "sama sama",
+        //    while still catching English duplicates like "the the" even if movie-subtitle lists contain "the").
+        let is_id_redup = self
+            .id_rank
+            .get(&wl)
+            .is_some_and(|&idr| self.en_rank.get(&wl).is_none_or(|&enr| idr < enr && idr < 10_200));
+        if pl == wl && wl.len() >= 2 && self.has_english(&wl) && !is_id_redup {
             return Some(Suggestion {
                 original: format!("{p} {w}"),
                 candidates: vec![p.to_string()],
@@ -1301,6 +1306,46 @@ impl Dictionary {
         }
 
         None
+    }
+
+    /// Smartphone-keyboard suggestion bar: ALWAYS shows a pill while inside a word (len >= 2),
+    /// even when already spelled correctly. Never sets `confident: true` on valid/unknown words
+    /// so Space won't auto-replace unless the user explicitly picks a chip.
+    pub fn suggest_bar(&self, raw: &str, prev_word: Option<&str>) -> Option<Suggestion> {
+        if let Some(s) = self.suggest(raw, prev_word) {
+            return Some(s);
+        }
+        let word = raw.trim();
+        if word.len() < 2 || word.len() > 28 {
+            return None;
+        }
+        if word.starts_with(';')
+            || !word
+                .bytes()
+                .all(|b| b.is_ascii_alphabetic() || b == b'\'')
+        {
+            return None;
+        }
+        if word.len() >= 2 && word.bytes().all(|b| b.is_ascii_uppercase()) {
+            return None;
+        }
+
+        let lower = word.to_ascii_lowercase();
+        let prev_lower = prev_word
+            .map(|p| p.trim().to_ascii_lowercase())
+            .filter(|p| !p.is_empty());
+
+        let mut candidates = vec![word.to_string()];
+        if lower.len() >= 2 && !lower.contains('\'') {
+            self.append_prefix_candidates(word, &lower, prev_lower.as_deref(), &mut candidates, 3);
+        }
+        let unknown = !self.is_known_word(&lower);
+        Some(Suggestion {
+            original: word.to_string(),
+            candidates,
+            confident: false,
+            is_typo: unknown,
+        })
     }
 
     fn append_prefix_candidates(
@@ -1946,5 +1991,27 @@ mod tests {
         let removed = remove_custom_text(&replaced, "TAURI");
         assert!(removed.starts_with("# Header\n"));
         assert!(!removed.to_ascii_lowercase().contains("tauri"));
+    }
+
+    #[test]
+    fn smartphone_suggest_bar_always_shows_for_words() {
+        let mut d = Dictionary::load();
+        d.learned.words.clear();
+        d.learned.fixes.clear();
+
+        // Valid common word still shows pill (confident=false so Space never alters it).
+        let ok = d.suggest_bar("hello", None).expect("bar shows for valid word");
+        assert!(!ok.confident);
+        assert!(!ok.is_typo);
+        assert_eq!(ok.candidates[0], "hello");
+
+        // Unknown long word shows pill with +word chip (is_typo=true) and confident=false.
+        let unk = d.suggest_bar("Xzqwerty", None).expect("bar shows for unknown word");
+        assert!(!unk.confident);
+        assert!(unk.is_typo);
+        assert_eq!(unk.candidates[0], "Xzqwerty");
+
+        // Existing auto-fix behavior in `suggest()` stays untouched (returns None for "hello").
+        assert!(d.suggest("hello", None).is_none());
     }
 }
