@@ -448,6 +448,11 @@ pub fn apply_accepted_suggestion(original: String, replacement: String) {
             let prev = g.prev_word.clone();
             let should_flush = g.dict.learn_word(prev.as_deref(), &replacement);
             g.prev_word = Some(replacement.clone());
+            if g.line_words.len() >= 24 {
+                g.line_words.remove(0);
+            }
+            g.line_words.push(replacement.clone());
+            g.just_spaced = true;
             g.current_word.clear();
             g.active_suggestion = None;
             if should_flush {
@@ -840,6 +845,33 @@ unsafe extern "system" fn ll_keyboard_proc(code: i32, wparam: usize, lparam: isi
         }
     }
 
+    // Ctrl+Backspace deletes the current (or previous) word; keep line_words in sync so
+    // backspacing further still surfaces pills for earlier words.
+    if vk == VK_BACK && ctrl && !alt && !shift && !win {
+        let mut had_any = crate::native_overlay::is_visible();
+        if let Ok(mut g) = state_arc.try_lock() {
+            if !g.current_word.is_empty() {
+                g.current_word.clear();
+                g.just_spaced = !g.line_words.is_empty();
+            } else if !g.line_words.is_empty() {
+                g.line_words.pop();
+                g.prev_word = g.line_words.last().cloned();
+                g.just_spaced = !g.line_words.is_empty();
+            }
+            g.last_autofix = None;
+            let had_sug = g.active_suggestion.take().is_some();
+            let had_sel = g.select_open;
+            g.select_open = false;
+            had_any = had_any || had_sug || had_sel;
+        }
+        if had_any {
+            SUGGEST_SEQ.fetch_add(1, Ordering::Relaxed);
+            crate::native_overlay::hide_fast();
+            let _ = tx.send(HookEvent::DismissAll);
+        }
+        return CallNextHookEx(std::ptr::null_mut(), code, wparam, lparam);
+    }
+
     // Any other Ctrl/Alt/Win chord (e.g. Ctrl+C, Ctrl+V, Ctrl+X, Ctrl+Z) clears word buffer and dismisses popups.
     if ctrl || alt || win {
         let mut had_any = crate::native_overlay::is_visible();
@@ -892,6 +924,15 @@ unsafe extern "system" fn ll_keyboard_proc(code: i32, wparam: usize, lparam: isi
     if vk == VK_BACK {
         if let Ok(mut g) = state_arc.lock() {
             if let Some((orig, repl, delim)) = g.last_autofix.take() {
+                if delim == ' ' {
+                    if let Some(last) = g.line_words.last_mut() {
+                        if *last == repl {
+                            *last = orig.clone();
+                        }
+                    }
+                    g.prev_word = Some(orig.clone());
+                    g.just_spaced = true;
+                }
                 g.current_word.clear();
                 g.active_suggestion = None;
                 let _ = tx.send(HookEvent::RevertAutoFix {
