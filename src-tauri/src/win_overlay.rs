@@ -31,11 +31,10 @@ pub fn init_caret_thread() {
     }
 }
 
-/// Returns `(caret_x, caret_top, caret_height)` in physical screen pixels.
-/// Tries: 1) Win32 GetGUIThreadInfo, 2) MSAA OBJID_CARET (Chrome/Electron/Office),
-/// 3) UI Automation TextPattern2/Selection (Win11 Notepad/WinUI), 4) mouse cursor fallback.
+/// Returns `Some((caret_x, caret_top, caret_height))` when a real text caret is found.
+/// Never falls back to the mouse cursor so callers can distinguish real carets from fallbacks.
 #[cfg(windows)]
-pub fn get_caret_or_cursor_rect() -> (i32, i32, i32) {
+pub fn get_caret_rect() -> Option<(i32, i32, i32)> {
     unsafe {
         let fg = GetForegroundWindow();
         if !fg.is_null() && IsHungAppWindow(fg) == 0 {
@@ -51,7 +50,7 @@ pub fn get_caret_or_cursor_rect() -> (i32, i32, i32) {
                 };
                 if ClientToScreen(info.hwndCaret, &mut pt) != 0 && (pt.x != 0 || pt.y != 0) {
                     let h = (info.rcCaret.bottom - info.rcCaret.top).clamp(16, 48);
-                    return (pt.x, pt.y, h);
+                    return Some((pt.x, pt.y, h));
                 }
             }
 
@@ -61,23 +60,40 @@ pub fn get_caret_or_cursor_rect() -> (i32, i32, i32) {
                 fg
             };
             if let Some(rect) = caret_from_msaa(focus_hwnd) {
-                return rect;
+                return Some(rect);
             }
             if focus_hwnd != fg {
                 if let Some(rect) = caret_from_msaa(fg) {
-                    return rect;
+                    return Some(rect);
                 }
             }
 
             if let Some(rect) = caret_from_uia() {
-                return rect;
+                return Some(rect);
             }
         }
+        None
+    }
+}
 
+#[cfg(windows)]
+pub fn get_cursor_rect() -> (i32, i32, i32) {
+    unsafe {
         let mut cur = POINT { x: 200, y: 200 };
         GetCursorPos(&mut cur);
         (cur.x, cur.y, 20)
     }
+}
+
+#[cfg(windows)]
+pub fn fg_hwnd() -> isize {
+    unsafe { GetForegroundWindow() as isize }
+}
+
+/// Returns `(caret_x, caret_top, caret_height)` in physical screen pixels, falling back to cursor.
+#[cfg(windows)]
+pub fn get_caret_or_cursor_rect() -> (i32, i32, i32) {
+    get_caret_rect().unwrap_or_else(get_cursor_rect)
 }
 
 #[cfg(windows)]
@@ -119,7 +135,8 @@ fn caret_from_msaa(hwnd: windows_sys::Win32::Foundation::HWND) -> Option<(i32, i
 #[cfg(windows)]
 fn caret_from_uia() -> Option<(i32, i32, i32)> {
     use windows::Win32::UI::Accessibility::{
-        IUIAutomationTextPattern, IUIAutomationTextPattern2, UIA_TextPattern2Id, UIA_TextPatternId,
+        IUIAutomationTextPattern, IUIAutomationTextPattern2, TextUnit_Character,
+        UIA_TextPattern2Id, UIA_TextPatternId,
     };
 
     UIA_INSTANCE.with(|slot| {
@@ -137,6 +154,15 @@ fn caret_from_uia() -> Option<(i32, i32, i32)> {
                             return Some(r);
                         }
                     }
+                    if let Ok(cloned) = range.Clone() {
+                        if cloned.ExpandToEnclosingUnit(TextUnit_Character).is_ok() {
+                            if let Ok(sa) = cloned.GetBoundingRectangles() {
+                                if let Some(r) = first_rect_from_safearray(sa) {
+                                    return Some(r);
+                                }
+                            }
+                        }
+                    }
                 }
             }
 
@@ -147,6 +173,15 @@ fn caret_from_uia() -> Option<(i32, i32, i32)> {
                             if let Ok(sa) = range.GetBoundingRectangles() {
                                 if let Some(r) = first_rect_from_safearray(sa) {
                                     return Some(r);
+                                }
+                            }
+                            if let Ok(cloned) = range.Clone() {
+                                if cloned.ExpandToEnclosingUnit(TextUnit_Character).is_ok() {
+                                    if let Ok(sa) = cloned.GetBoundingRectangles() {
+                                        if let Some(r) = first_rect_from_safearray(sa) {
+                                            return Some(r);
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -195,6 +230,18 @@ unsafe fn first_rect_from_safearray(
 
 #[cfg(not(windows))]
 pub fn init_caret_thread() {}
+#[cfg(not(windows))]
+pub fn get_caret_rect() -> Option<(i32, i32, i32)> {
+    None
+}
+#[cfg(not(windows))]
+pub fn get_cursor_rect() -> (i32, i32, i32) {
+    (200, 200, 20)
+}
+#[cfg(not(windows))]
+pub fn fg_hwnd() -> isize {
+    0
+}
 #[cfg(not(windows))]
 pub fn get_caret_or_cursor_rect() -> (i32, i32, i32) {
     (200, 200, 20)

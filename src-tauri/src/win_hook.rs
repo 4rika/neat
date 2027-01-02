@@ -161,7 +161,8 @@ where
     thread::spawn(move || {
         win_overlay::init_caret_thread();
         let mut pending: Option<(SuggestPayload, u64, Instant)> = None;
-        let mut cached_caret: Option<((i32, i32, i32), Instant)> = None;
+        let mut cached_caret: Option<(isize, (i32, i32, i32), Instant)> = None;
+        let mut last_real_caret: Option<(isize, (i32, i32, i32), Instant)> = None;
 
         loop {
             let next_ev = if let Some((_, _, due)) = pending {
@@ -169,12 +170,29 @@ where
                 if now >= due {
                     let (mut payload, seq, _) = pending.take().unwrap();
                     if SUGGEST_SEQ.load(Ordering::Relaxed) == seq {
+                        let fg = win_overlay::fg_hwnd();
                         let (x, y, h) = match cached_caret {
-                            Some((rect, ts)) if ts.elapsed() < Duration::from_millis(450) => rect,
-                            _ => {
-                                let rect = win_overlay::get_caret_or_cursor_rect();
-                                cached_caret = Some((rect, Instant::now()));
+                            Some((h_wnd, rect, ts))
+                                if h_wnd == fg && ts.elapsed() < Duration::from_millis(450) =>
+                            {
                                 rect
+                            }
+                            _ => {
+                                if let Some(rect) = win_overlay::get_caret_rect() {
+                                    let now = Instant::now();
+                                    cached_caret = Some((fg, rect, now));
+                                    last_real_caret = Some((fg, rect, now));
+                                    rect
+                                } else if let Some((h_wnd, rect, ts)) = last_real_caret {
+                                    if h_wnd == fg && ts.elapsed() < Duration::from_secs(15) {
+                                        // Keep the last real caret for this window instead of jumping to mouse.
+                                        rect
+                                    } else {
+                                        win_overlay::get_cursor_rect()
+                                    }
+                                } else {
+                                    win_overlay::get_cursor_rect()
+                                }
                             }
                         };
                         if SUGGEST_SEQ.load(Ordering::Relaxed) == seq {
@@ -216,9 +234,15 @@ where
                     let delay_ms = if payload.is_typo { 28 } else { 40 };
                     pending = Some((payload, seq, Instant::now() + Duration::from_millis(delay_ms)));
                 }
-                HookEvent::HideSuggest | HookEvent::DismissAll => {
+                HookEvent::HideSuggest => {
                     pending = None;
                     cached_caret = None;
+                    on_event(next_ev, None);
+                }
+                HookEvent::DismissAll => {
+                    pending = None;
+                    cached_caret = None;
+                    last_real_caret = None;
                     on_event(next_ev, None);
                 }
                 HookEvent::AcceptCurrent {
