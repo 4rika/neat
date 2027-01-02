@@ -21,7 +21,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     RegisterClassExW, SendMessageW, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos,
     SetWindowTextW, ShowWindow, TranslateMessage, UpdateLayeredWindow, CS_HREDRAW, CS_VREDRAW,
     ES_AUTOHSCROLL, GWLP_USERDATA, GWLP_WNDPROC, HWND_TOPMOST, MSG, SWP_NOACTIVATE, SWP_NOMOVE,
-    SWP_NOSIZE, SWP_SHOWWINDOW, SW_HIDE, SW_SHOW, ULW_ALPHA, WM_APP,
+    SWP_NOSIZE, SWP_SHOWWINDOW, SW_HIDE, ULW_ALPHA, WM_APP,
     WM_CHAR, WM_CTLCOLOREDIT, WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDOWN, WM_MOUSEMOVE, WM_USER,
     WNDCLASSEXW, WS_CHILD, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
     WS_POPUP, WS_TABSTOP, WS_VISIBLE,
@@ -1551,11 +1551,25 @@ fn render_card_layered(
 
         if let Some((lx, ly, lw, lh)) = ask_host_rect {
             if !ask_host_hwnd.is_null() {
-                MoveWindow(ask_host_hwnd, px_pos + lx, py_pos + ly, lw.max(20), lh.max(16), 1);
                 if !edit_hwnd.is_null() {
                     MoveWindow(edit_hwnd, 0, 0, lw.max(20), lh.max(16), 1);
                 }
-                ShowWindow(ask_host_hwnd, SW_SHOW);
+                let swp_flags = if focus_edit {
+                    SWP_SHOWWINDOW
+                } else {
+                    SWP_NOACTIVATE | SWP_SHOWWINDOW
+                };
+                // Keep ask_host_hwnd strictly ABOVE card_hwnd in the TOPMOST band so clicks
+                // and focus always reach the EDIT control instead of the layered glass card.
+                SetWindowPos(
+                    ask_host_hwnd,
+                    HWND_TOPMOST,
+                    px_pos + lx,
+                    py_pos + ly,
+                    lw.max(20),
+                    lh.max(16),
+                    swp_flags,
+                );
                 if focus_edit {
                     let router = STATE.get().and_then(|s| s.lock().ok()).map(|g| g.hwnd).unwrap_or(0);
                     if router != 0 {
@@ -1967,6 +1981,15 @@ unsafe extern "system" fn host_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lp
                     .map(|g| (g.ask_host_hwnd, g.edit_hwnd))
                     .unwrap_or((0, 0));
                 if ah != 0 {
+                    SetWindowPos(
+                        ah as HWND,
+                        HWND_TOPMOST,
+                        0,
+                        0,
+                        0,
+                        0,
+                        SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW,
+                    );
                     SetForegroundWindow(ah as HWND);
                 }
                 if eh != 0 {
