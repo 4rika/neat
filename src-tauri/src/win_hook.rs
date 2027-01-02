@@ -1278,6 +1278,79 @@ fn update_suggestion_locked(g: &mut SharedHookState, tx: &Sender<HookEvent>) {
     }
 }
 
+const NON_GAME_FULLSCREEN_APPS: &[&str] = &[
+    "chrome.exe",
+    "msedge.exe",
+    "firefox.exe",
+    "brave.exe",
+    "opera.exe",
+    "vivaldi.exe",
+    "code.exe",
+    "cursor.exe",
+    "notepad.exe",
+    "notepad++.exe",
+    "whatsapp.exe",
+    "telegram.exe",
+    "discord.exe",
+    "slack.exe",
+    "ms-teams.exe",
+    "teams.exe",
+    "winword.exe",
+    "excel.exe",
+    "powerpnt.exe",
+    "antigravity.exe",
+];
+
+#[cfg(windows)]
+fn is_fullscreen_game(hwnd: windows_sys::Win32::Foundation::HWND, exe: &str) -> bool {
+    use windows_sys::Win32::Foundation::RECT;
+    use windows_sys::Win32::Graphics::Gdi::{
+        GetMonitorInfoW, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTONEAREST,
+    };
+    use windows_sys::Win32::UI::WindowsAndMessaging::{GetWindowRect, GWL_STYLE, WS_CAPTION};
+
+    #[link(name = "shell32")]
+    extern "system" {
+        fn SHQueryUserNotificationState(pquns: *mut i32) -> i32;
+    }
+    #[link(name = "user32")]
+    extern "system" {
+        fn GetWindowLongW(hwnd: windows_sys::Win32::Foundation::HWND, nindex: i32) -> i32;
+    }
+
+    if hwnd.is_null() {
+        return false;
+    }
+    // QUNS_BUSY = 2, QUNS_RUNNING_D3D_FULL_SCREEN = 3
+    let mut state: i32 = 0;
+    if unsafe { SHQueryUserNotificationState(&mut state) } == 0 && (state == 2 || state == 3) {
+        return true;
+    }
+    if NON_GAME_FULLSCREEN_APPS.contains(&exe) {
+        return false;
+    }
+    unsafe {
+        let style = GetWindowLongW(hwnd, GWL_STYLE) as u32;
+        if (style & WS_CAPTION) != 0 {
+            return false;
+        }
+        let mut rc: RECT = std::mem::zeroed();
+        if GetWindowRect(hwnd, &mut rc) == 0 {
+            return false;
+        }
+        let mon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+        let mut mi: MONITORINFO = std::mem::zeroed();
+        mi.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
+        if GetMonitorInfoW(mon, &mut mi) == 0 {
+            return false;
+        }
+        rc.left <= mi.rcMonitor.left + 1
+            && rc.top <= mi.rcMonitor.top + 1
+            && rc.right >= mi.rcMonitor.right - 1
+            && rc.bottom >= mi.rcMonitor.bottom - 1
+    }
+}
+
 #[cfg(windows)]
 fn inspect_foreground_cached(
     hwnd: windows_sys::Win32::Foundation::HWND,
@@ -1286,13 +1359,15 @@ fn inspect_foreground_cached(
     state_arc: &Arc<Mutex<SharedHookState>>,
 ) -> (bool, String) {
     thread_local! {
-        static FG_CACHE: std::cell::RefCell<(isize, u64, bool, String)> =
-            const { std::cell::RefCell::new((0, 0, false, String::new())) };
+        // (fg_id, blk_ver, checked_tick, blocked, exe)
+        static FG_CACHE: std::cell::RefCell<(isize, u64, u32, bool, String)> =
+            const { std::cell::RefCell::new((0, 0, 0, false, String::new())) };
     }
+    let now = tick_count();
     if let Some(hit) = FG_CACHE.with(|c| {
         let b = c.borrow();
-        if b.0 == fg_id && b.1 == blk_ver && fg_id != 0 {
-            Some((b.2, b.3.clone()))
+        if b.0 == fg_id && b.1 == blk_ver && fg_id != 0 && now.wrapping_sub(b.2) < 1_500 {
+            Some((b.3, b.4.clone()))
         } else {
             None
         }
@@ -1304,9 +1379,12 @@ fn inspect_foreground_cached(
         .ok()
         .map(|g| (g.own_pid, g.blocked_apps_lower.clone()))
         .unwrap_or((0, Vec::new()));
-    let (blocked, exe) = inspect_foreground_app(hwnd, own_pid, &user_blocked);
+    let (mut blocked, exe) = inspect_foreground_app(hwnd, own_pid, &user_blocked);
+    if !blocked && is_fullscreen_game(hwnd, &exe) {
+        blocked = true;
+    }
     FG_CACHE.with(|c| {
-        *c.borrow_mut() = (fg_id, blk_ver, blocked, exe.clone());
+        *c.borrow_mut() = (fg_id, blk_ver, now, blocked, exe.clone());
     });
     (blocked, exe)
 }
